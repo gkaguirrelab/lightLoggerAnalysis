@@ -2,7 +2,65 @@
 % Pupil Labs Data Cleaning, Imputation, and Kinematic Smoothing Routine
 % =========================================================================
 
-% 1. Load the data files while preserving the original CSV column names
+% 0. Analysis Parameters, Thresholds, and Sensor Dimensions
+% -------------------------------------------------------------------------
+% Sensor dimensions & allowed gaze bounds [px]
+params.sensor_width_px  = 640;
+params.sensor_height_px = 480;
+params.gaze_x_bounds_px = [0, params.sensor_width_px];
+params.gaze_y_bounds_px = [0, params.sensor_height_px];
+
+% Asymmetric blink padding [ms] (applied to pupil, eyelid aperture, & gaze)
+params.blink_pad_pre_ms  = 110;  % Pre-blink padding to catch downstroke
+params.blink_pad_post_ms = 160;  % Post-blink padding to catch slower upstroke
+
+% Physiological pupil validity bounds [min, max] in mm
+params.pupil_bounds_mm = [1.5, 8.5];
+
+% Unflagged blink detection: non-physiological pupil transients (5b)
+params.baseline_win_s      = 3.0;   % Rolling median window for local baseline [s]
+params.vel_smooth_s        = 0.015; % Mild smoothing window for velocity calc [s]
+params.drop_thresh_mm      = 0.50;  % Minimum apparent drop below baseline [mm]
+params.max_transient_s     = 1.5;   % Max duration of a blink-like transient [s]
+params.vel_down_thresh_mms = -12.0; % Non-physiological constriction speed [mm/s]
+params.vel_up_thresh_mms   = 12.0;  % Non-physiological redilation speed [mm/s]
+params.vel_pad_s           = 0.05;  % Window around drop edges to check velocity [s]
+params.return_win_s        = 0.15;  % Window after drop to verify baseline return [s]
+params.return_tol_mm       = 0.25;  % Must recover within this distance of baseline [mm]
+
+% Unflagged blink detection: sustained low mean eyelid aperture (5c)
+params.aperture_blink_thresh_mm = 2.00; % Full/near-full eyelid closure threshold [mm]
+params.min_aperture_blink_dur_s = 0.04; % Minimum closure duration [s]
+
+% Unflagged blink detection: rapid partial-blink eyelid aperture transients (5d)
+params.ap_baseline_win_s      = 2.0;   % Rolling median window for open-lid baseline [s]
+params.ap_vel_smooth_s        = 0.015; % Mild smoothing window for lid velocity calc [s]
+params.ap_drop_thresh_mm      = 1.50;  % Minimum drop below local baseline [mm]
+params.ap_cand_bridge_s       = 0.025; % Bridge brief threshold flickers inside a dip [s]
+params.ap_min_transient_s     = 0.015; % Minimum partial-blink duration [s]
+params.ap_max_transient_s     = 0.35;  % Max duration (excludes downward-gaze holds) [s]
+params.ap_vel_down_thresh_mms = -35.0; % Rapid lid closing velocity threshold [mm/s]
+params.ap_vel_up_thresh_mms   = 25.0;  % Rapid lid reopening velocity threshold [mm/s]
+params.ap_vel_pad_s           = 0.08;  % Window around drop edges to check velocity [s]
+params.ap_return_win_s        = 0.20;  % Window after drop to verify baseline return [s]
+params.ap_return_tol_mm       = 0.75;  % Must recover within this distance of baseline [mm]
+
+% Kinematic spike detection, mask dilation, & blink-cluster bridging
+params.pupil_spike_thresh_mm    = 0.25; % Frame-to-frame pupil jump [mm]
+params.aperture_spike_thresh_mm = 0.30; % Frame-to-frame aperture jump [mm]
+params.spike_dilation_samples   = 5;    % Dilation window for frame-to-frame spikes [samples]
+params.min_inter_blink_s        = 0.40; % Bridge padded blinks separated by <= this [s]
+
+% Imputation maximum gap limits [s]
+params.max_general_gap_s = 0.50; % General non-blink tracking loss cap [s]
+params.max_blink_gap_s   = 5.0;  % Single blink & sequential blink cluster cap [s]
+
+% Final smoothing
+params.smooth_window_samples = 3; % Median & Savitzky-Golay filter window [samples]
+
+% =========================================================================
+% 1. Load Data Files
+% =========================================================================
 opts = detectImportOptions('3d_eye_states.csv');
 opts.VariableNamingRule = 'preserve';
 eye_data = readtable('3d_eye_states.csv', opts);
@@ -15,242 +73,307 @@ opts_blinks = detectImportOptions('blinks.csv');
 opts_blinks.VariableNamingRule = 'preserve';
 blinks_data = readtable('blinks.csv', opts_blinks);
 
-% 2. Define the Master Timeline (using gaze as the lower-resolution base)
+% =========================================================================
+% 2. Define Master Timeline & Interpolate Eye States onto Gaze Timebase
+% =========================================================================
 gaze_t_ns = gaze_data.("timestamp [ns]");
-eye_t_ns = eye_data.("timestamp [ns]");
+eye_t_ns  = eye_data.("timestamp [ns]");
 
-% Restrict the timeline to the overlapping domain of both sensors to prevent 
-% interpolation artifacts (wild deflections) at the start or end of the data.
-min_valid_t_ns = max(gaze_t_ns(1), eye_t_ns(1));
-max_valid_t_ns = min(gaze_t_ns(end), eye_t_ns(end));
-valid_time_idx = (gaze_t_ns >= min_valid_t_ns) & (gaze_t_ns <= max_valid_t_ns);
+valid_time_idx = (gaze_t_ns >= max(gaze_t_ns(1), eye_t_ns(1))) & ...
+                 (gaze_t_ns <= min(gaze_t_ns(end), eye_t_ns(end)));
 
-t_ns = gaze_t_ns(valid_time_idx);
-t_sec = (t_ns - t_ns(1)) / 1e9; % Convert to seconds for reference/plotting
+t_ns  = gaze_t_ns(valid_time_idx);
+t_sec = (t_ns - t_ns(1)) / 1e9;
+fs    = 1 / median(diff(t_sec), 'omitnan');
 
-% Extract and interpolate bilateral vectors from 3d_eye_states onto the valid gaze timebase
-pupil_L = interp1(eye_t_ns, eye_data.("pupil diameter left [mm]"), t_ns, 'linear');
-pupil_R = interp1(eye_t_ns, eye_data.("pupil diameter right [mm]"), t_ns, 'linear');
-aperture_L = interp1(eye_t_ns, eye_data.("eyelid aperture left [mm]"), t_ns, 'linear');
+pupil_L    = interp1(eye_t_ns, eye_data.("pupil diameter left [mm]"),   t_ns, 'linear');
+pupil_R    = interp1(eye_t_ns, eye_data.("pupil diameter right [mm]"),  t_ns, 'linear');
+aperture_L = interp1(eye_t_ns, eye_data.("eyelid aperture left [mm]"),  t_ns, 'linear');
 aperture_R = interp1(eye_t_ns, eye_data.("eyelid aperture right [mm]"), t_ns, 'linear');
 
-% 3. Extract Gaze Data (Native to this timebase, bound to the overlapping domain)
-gaze_x = gaze_data.("gaze x [px]")(valid_time_idx);
-gaze_y = gaze_data.("gaze y [px]")(valid_time_idx);
+% =========================================================================
+% 3. Extract Gaze Data & Apply Spatial Bounds
+% =========================================================================
+gaze_x_raw = gaze_data.("gaze x [px]")(valid_time_idx);
+gaze_y_raw = gaze_data.("gaze y [px]")(valid_time_idx);
 
-% First-stage spatial bounds filtering: NaN any coordinates outside the sensor frame
-out_of_bounds_gaze = (gaze_x < 0) | (gaze_x > 640) | (gaze_y < 0) | (gaze_y > 480);
-gaze_x(out_of_bounds_gaze) = NaN;
-gaze_y(out_of_bounds_gaze) = NaN;
+is_gaze_oob = (gaze_x_raw < params.gaze_x_bounds_px(1)) | (gaze_x_raw > params.gaze_x_bounds_px(2)) | ...
+              (gaze_y_raw < params.gaze_y_bounds_px(1)) | (gaze_y_raw > params.gaze_y_bounds_px(2));
 
-% 4. Asymmetric Blink Masking 
-is_blink = false(size(t_ns));
-is_blink_raw = false(size(t_ns)); % Store the unpadded blink vector
-pad_ns_pre  = 100 * 1e6; % 100 ms pre-blink padding to catch the downstroke
-pad_ns_post = 150 * 1e6; % 150 ms post-blink padding to catch the slower upstroke
+gaze_x = gaze_x_raw;
+gaze_y = gaze_y_raw;
+gaze_x(is_gaze_oob) = NaN;
+gaze_y(is_gaze_oob) = NaN;
 
+% =========================================================================
+% 4. Physiological Validity Bounds & Raw Snapshot
+% =========================================================================
+pupil_L((pupil_L < params.pupil_bounds_mm(1)) | (pupil_L > params.pupil_bounds_mm(2))) = NaN;
+pupil_R((pupil_R < params.pupil_bounds_mm(1)) | (pupil_R > params.pupil_bounds_mm(2))) = NaN;
+
+pupil_combined    = mean([pupil_L, pupil_R], 2, 'omitnan');
+aperture_mean_raw = mean([aperture_L, aperture_R], 2, 'omitnan');
+aperture_diff_raw = aperture_L - aperture_R;
+pupil_raw         = pupil_combined;
+
+% =========================================================================
+% 5. Unified Blink Detection (Native + Pupil + Low Aperture + Lid Transients)
+% =========================================================================
+pad_ns_pre  = params.blink_pad_pre_ms  * 1e6;
+pad_ns_post = params.blink_pad_post_ms * 1e6;
+
+% 5a. Native blinks from blinks.csv
+is_blink     = false(size(t_ns));
+is_blink_raw = false(size(t_ns));
 for i = 1:height(blinks_data)
-    raw_start = blinks_data.("start timestamp [ns]")(i);
-    raw_end   = blinks_data.("end timestamp [ns]")(i);
-    
-    % Record the raw, unpadded blinks for visualization
-    is_blink_raw = is_blink_raw | (t_ns >= raw_start & t_ns <= raw_end);
-    
-    % Apply padding for the actual removal mask
-    start_t = raw_start - pad_ns_pre;
-    end_t   = raw_end + pad_ns_post;
-    is_blink = is_blink | (t_ns >= start_t & t_ns <= end_t);
+    rs = blinks_data.("start timestamp [ns]")(i);
+    re = blinks_data.("end timestamp [ns]")(i);
+    is_blink_raw = is_blink_raw | (t_ns >= rs & t_ns <= re);
+    is_blink     = is_blink     | (t_ns >= (rs - pad_ns_pre) & t_ns <= (re + pad_ns_post));
 end
 
-% 5. Validity Bounds (Remove physically impossible sizes independently)
-invalid_L = (pupil_L < 1.5) | (pupil_L > 8.5);
-invalid_R = (pupil_R < 1.5) | (pupil_R > 8.5);
-pupil_L(invalid_L) = NaN;
-pupil_R(invalid_R) = NaN;
+% 5b. Unflagged blinks from non-physiological pupil constriction/recovery
+pupil_no_blink = pupil_combined;
+pupil_no_blink(is_blink) = NaN;
 
-% Combine Eyes for Pupil and generate temporary combined aperture for spike detection
-pupil_combined = mean([pupil_L, pupil_R], 2, 'omitnan');
-aperture_combined_temp = mean([aperture_L, aperture_R], 2, 'omitnan');
+pupil_baseline = movmedian(pupil_no_blink, max(3, round(params.baseline_win_s * fs)), 'omitnan');
+pupil_vel      = gradient(movmean(pupil_no_blink, max(3, round(params.vel_smooth_s * fs)), 'omitnan'), t_sec);
 
-% --- SAVE RAW VECTORS FOR PLOTTING BEFORE MASKING ---
-pupil_raw = pupil_combined;
-aperture_L_raw = aperture_L;
-aperture_R_raw = aperture_R;
-aperture_mean_raw = mean([aperture_L_raw, aperture_R_raw], 2, 'omitnan');
-aperture_diff_raw = aperture_L_raw - aperture_R_raw;
-gaze_x_raw = gaze_x;
-gaze_y_raw = gaze_y;
+is_cand_drop = (~is_blink) & ((pupil_baseline - pupil_combined) > params.drop_thresh_mm);
+d_cand       = diff([false; is_cand_drop; false]);
+cand_starts  = find(d_cand == 1);
+cand_ends    = find(d_cand == -1) - 1;
 
-% 6. Kinematic Spike Detection and Independent Mask Dilation
-% Calculate frame-to-frame absolute derivatives for physiological states
-diff_pupil = [0; abs(diff(pupil_combined))];
-diff_aperture = [0; abs(diff(aperture_combined_temp))];
+is_blink_inferred_raw = false(size(t_ns));
+vel_pad_samples = round(params.vel_pad_s * fs);
+ret_win_samples = round(params.return_win_s * fs);
 
-% Calculate frame-to-frame absolute derivatives (velocity) for spatial gaze
-diff_gaze_x = [0; abs(diff(gaze_x))];
-diff_gaze_y = [0; abs(diff(gaze_y))];
-diff_gaze_mag = sqrt(diff_gaze_x.^2 + diff_gaze_y.^2);
+for i = 1:length(cand_starts)
+    s_idx = cand_starts(i);
+    e_idx = cand_ends(i);
+    if (t_sec(e_idx) - t_sec(s_idx)) > params.max_transient_s
+        continue;
+    end
+    w0 = max(1, s_idx - vel_pad_samples);
+    w1 = min(length(t_ns), e_idx + vel_pad_samples);
+    min_vel = min(pupil_vel(w0:w1), [], 'omitnan');
+    max_vel = max(pupil_vel(w0:w1), [], 'omitnan');
+    
+    post_peak  = max(pupil_no_blink(e_idx:min(length(t_ns), e_idx + ret_win_samples)), [], 'omitnan');
+    local_base = median(pupil_baseline(s_idx:e_idx), 'omitnan');
+    if ((min_vel < params.vel_down_thresh_mms) || (max_vel > params.vel_up_thresh_mms)) && ...
+       ~isnan(post_peak) && ((local_base - post_peak) < params.return_tol_mm)
+        is_blink_inferred_raw(s_idx:e_idx) = true;
+    end
+end
+is_blink = is_blink | padEvents(is_blink_inferred_raw, t_ns, pad_ns_pre, pad_ns_post);
 
-% Thresholds adjusted for typical lower-res gaze sample rates
-is_physio_spike = (diff_pupil > 0.25) | (diff_aperture > 0.3);
-is_gaze_spike = diff_gaze_mag > 40; % Threshold for anomalous gaze jumps (> 30 px/frame)
+% 5c. Unflagged blinks from sustained low mean eyelid aperture
+is_low_ap = (~is_blink) & (aperture_mean_raw < params.aperture_blink_thresh_mm);
+d_ap      = diff([false; is_low_ap; false]);
+ap_starts = find(d_ap == 1);
+ap_ends   = find(d_ap == -1) - 1;
 
-% Dilate the respective masks using movmax
-dilation_window_samples = 5; 
-is_blink_dilated = movmax(is_blink, dilation_window_samples) > 0;
-is_physio_spike_dilated = movmax(is_physio_spike, dilation_window_samples) > 0;
-is_gaze_spike_dilated = movmax(is_gaze_spike, dilation_window_samples) > 0;
+is_blink_aperture_raw = false(size(t_ns));
+for i = 1:length(ap_starts)
+    s_idx = ap_starts(i);
+    e_idx = ap_ends(i);
+    if ((t_sec(e_idx) - t_sec(s_idx)) + 1/fs) >= params.min_aperture_blink_dur_s
+        is_blink_aperture_raw(s_idx:e_idx) = true;
+    end
+end
+is_blink = is_blink | padEvents(is_blink_aperture_raw, t_ns, pad_ns_pre, pad_ns_post);
 
-% Combine for the master physiological removal mask
-physio_mask = is_blink_dilated | is_physio_spike_dilated;
+% 5d. Unflagged partial blinks from rapid eyelid aperture reduction & return
+ap_no_blink = aperture_mean_raw;
+ap_no_blink(is_blink) = NaN;
 
-% Targeted Gaze Scrutiny: Only censor gaze if it exhibits a high derivative spike 
-% *during* a padded blink region. This prevents over-filtering stable tracking.
-gaze_mask = is_blink_dilated & is_gaze_spike_dilated;
+ap_baseline = movmedian(ap_no_blink, max(3, round(params.ap_baseline_win_s * fs)), 'omitnan');
+ap_vel      = gradient(movmean(aperture_mean_raw, max(3, round(params.ap_vel_smooth_s * fs)), 'omitnan'), t_sec);
 
-% Censor variables using their respective domain masks
+% Identify candidate drops and bridge brief threshold flickers inside a single dip
+is_ap_cand = (~is_blink) & ((ap_baseline - aperture_mean_raw) > params.ap_drop_thresh_mm);
+is_ap_cand = bridgeShortGaps(is_ap_cand, round(params.ap_cand_bridge_s * fs)) & (~is_blink);
+
+d_apt      = diff([false; is_ap_cand; false]);
+apt_starts = find(d_apt == 1);
+apt_ends   = find(d_apt == -1) - 1;
+
+is_blink_ap_transient_raw = false(size(t_ns));
+ap_vel_pad_samples = round(params.ap_vel_pad_s * fs);
+ap_ret_win_samples = round(params.ap_return_win_s * fs);
+
+for i = 1:length(apt_starts)
+    s_idx = apt_starts(i);
+    e_idx = apt_ends(i);
+    dur_s = (t_sec(e_idx) - t_sec(s_idx)) + 1/fs;
+    
+    if (dur_s < params.ap_min_transient_s) || (dur_s > params.ap_max_transient_s)
+        continue;
+    end
+    
+    w0 = max(1, s_idx - ap_vel_pad_samples);
+    w1 = min(length(t_ns), e_idx + ap_vel_pad_samples);
+    min_vel = min(ap_vel(w0:w1), [], 'omitnan');
+    max_vel = max(ap_vel(w0:w1), [], 'omitnan');
+    
+    post_peak  = max(aperture_mean_raw(e_idx:min(length(t_ns), e_idx + ap_ret_win_samples)), [], 'omitnan');
+    local_base = median(ap_baseline(s_idx:e_idx), 'omitnan');
+    
+    % Require BOTH rapid closing AND rapid reopening plus recovery toward baseline
+    if (min_vel < params.ap_vel_down_thresh_mms) && (max_vel > params.ap_vel_up_thresh_mms) && ...
+       ~isnan(post_peak) && ((local_base - post_peak) < params.ap_return_tol_mm)
+        is_blink_ap_transient_raw(s_idx:e_idx) = true;
+    end
+end
+is_blink = is_blink | padEvents(is_blink_ap_transient_raw, t_ns, pad_ns_pre, pad_ns_post);
+
+% Bridge short inter-blink intervals so sequential blink flurries impute smoothly
+is_blink_merged = bridgeShortGaps(is_blink, round(params.min_inter_blink_s * fs));
+
+% =========================================================================
+% 6. Frame-to-Frame Spike Censoring & Endpoint Clamping
+% =========================================================================
+diff_pupil    = [0; abs(diff(pupil_combined))];
+diff_aperture = [0; abs(diff(aperture_mean_raw))];
+
+is_physio_spike = movmax((diff_pupil > params.pupil_spike_thresh_mm) | ...
+                         (diff_aperture > params.aperture_spike_thresh_mm), ...
+                         params.spike_dilation_samples) > 0;
+
+physio_mask = is_blink_merged | is_physio_spike;
+gaze_mask   = is_blink_merged;
+
 pupil_combined(physio_mask) = NaN;
-aperture_L(physio_mask) = NaN;
-aperture_R(physio_mask) = NaN;
-gaze_x(gaze_mask) = NaN;
-gaze_y(gaze_mask) = NaN;
+aperture_L(physio_mask)     = NaN;
+aperture_R(physio_mask)     = NaN;
+gaze_x(gaze_mask)           = NaN;
+gaze_y(gaze_mask)           = NaN;
+
+% Clamp leading/trailing NaNs so pchip does not extrapolate wildly at edges
+pupil_combined = clampEdges(pupil_combined);
+aperture_L     = clampEdges(aperture_L);
+aperture_R     = clampEdges(aperture_R);
 
 % =========================================================================
-% Prevent end-of-vector pchip extrapolation spikes
-% Find the last valid observation and carry it forward to overwrite trailing NaNs
-last_valid_p = find(~isnan(pupil_combined), 1, 'last');
-if ~isempty(last_valid_p) && last_valid_p < length(pupil_combined)
-    pupil_combined(last_valid_p+1:end) = pupil_combined(last_valid_p);
-end
-
-last_valid_aL = find(~isnan(aperture_L), 1, 'last');
-if ~isempty(last_valid_aL) && last_valid_aL < length(aperture_L)
-    aperture_L(last_valid_aL+1:end) = aperture_L(last_valid_aL);
-end
-
-last_valid_aR = find(~isnan(aperture_R), 1, 'last');
-if ~isempty(last_valid_aR) && last_valid_aR < length(aperture_R)
-    aperture_R(last_valid_aR+1:end) = aperture_R(last_valid_aR);
-end
-
-% Prevent start-of-vector pchip extrapolation spikes
-% Find the first valid observation and carry it backward to overwrite leading NaNs
-first_valid_p = find(~isnan(pupil_combined), 1, 'first');
-if ~isempty(first_valid_p) && first_valid_p > 1
-    pupil_combined(1:first_valid_p-1) = pupil_combined(first_valid_p);
-end
-
-first_valid_aL = find(~isnan(aperture_L), 1, 'first');
-if ~isempty(first_valid_aL) && first_valid_aL > 1
-    aperture_L(1:first_valid_aL-1) = aperture_L(first_valid_aL);
-end
-
-first_valid_aR = find(~isnan(aperture_R), 1, 'first');
-if ~isempty(first_valid_aR) && first_valid_aR > 1
-    aperture_R(1:first_valid_aR-1) = aperture_R(first_valid_aR);
-end
+% 7. Gap-Aware Imputation & Final Smoothing
 % =========================================================================
+max_general_samples = round(params.max_general_gap_s * fs);
+max_blink_samples   = round(params.max_blink_gap_s   * fs);
 
-% 7. Targeted Imputation (With Physiological Safety Limits)
-% Sample gaps adjusted assuming lower sampling rate (e.g. 60-120Hz)
-max_general_gap_samples = 25;  
-max_blink_gap_samples = 200;   
+pupil_clean      = imputeWithBlinkCap(pupil_combined, 'pchip',   is_blink_merged, max_general_samples, max_blink_samples);
+aperture_L_clean = imputeWithBlinkCap(aperture_L,     'pchip',   is_blink_merged, max_general_samples, max_blink_samples);
+aperture_R_clean = imputeWithBlinkCap(aperture_R,     'pchip',   is_blink_merged, max_general_samples, max_blink_samples);
+gaze_x_clean     = imputeWithBlinkCap(gaze_x,         'nearest', gaze_mask,       max_general_samples, max_blink_samples);
+gaze_y_clean     = imputeWithBlinkCap(gaze_y,         'nearest', gaze_mask,       max_general_samples, max_blink_samples);
 
-% Pass 1: Interpolate for blinks, but CAP at the physiological blink maximum (2 seconds).
-pupil_full = fillmissing(pupil_combined, 'pchip', 'MaxGap', max_blink_gap_samples);
-aperture_L_full = fillmissing(aperture_L, 'pchip', 'MaxGap', max_blink_gap_samples);
-aperture_R_full = fillmissing(aperture_R, 'pchip', 'MaxGap', max_blink_gap_samples);
-gaze_x_full = fillmissing(gaze_x, 'nearest', 'MaxGap', max_blink_gap_samples);
-gaze_y_full = fillmissing(gaze_y, 'nearest', 'MaxGap', max_blink_gap_samples);
-
-% Pass 2: Apply the strict interpolation for general noise or tracking loss (250 ms).
-pupil_clean = fillmissing(pupil_combined, 'pchip', 'MaxGap', max_general_gap_samples);
-aperture_L_clean = fillmissing(aperture_L, 'pchip', 'MaxGap', max_general_gap_samples);
-aperture_R_clean = fillmissing(aperture_R, 'pchip', 'MaxGap', max_general_gap_samples);
-gaze_x_clean = fillmissing(gaze_x, 'nearest', 'MaxGap', max_general_gap_samples);
-gaze_y_clean = fillmissing(gaze_y, 'nearest', 'MaxGap', max_general_gap_samples);
-
-% Pass 3: Explicitly overwrite the targeted mask periods with the fully interpolated data.
-% Physiological variables overwrite entire blink regions
-pupil_clean(is_blink_dilated) = pupil_full(is_blink_dilated);
-aperture_L_clean(is_blink_dilated) = aperture_L_full(is_blink_dilated);
-aperture_R_clean(is_blink_dilated) = aperture_R_full(is_blink_dilated);
-
-% Gaze variables overwrite only the isolated artifact spikes detected during blinks
-gaze_x_clean(gaze_mask) = gaze_x_full(gaze_mask);
-gaze_y_clean(gaze_mask) = gaze_y_full(gaze_mask);
-
-% 8. Final Kinematic and State Smoothing
-window_size = 3; % Adjusted window for lower frequency data
-
-% Median filter for physiological states (preserves tonic baseline shifts)
-pupil_final = medfilt1(pupil_clean, window_size, 'omitnan', 'truncate');
-aperture_L_final = medfilt1(aperture_L_clean, window_size, 'omitnan', 'truncate');
-aperture_R_final = medfilt1(aperture_R_clean, window_size, 'omitnan', 'truncate');
-
-% Calculate Mean and Difference vectors from the independent cleaned signals
+w = params.smooth_window_samples;
+pupil_final         = medfilt1(pupil_clean,      w, 'omitnan', 'truncate');
+aperture_L_final    = medfilt1(aperture_L_clean, w, 'omitnan', 'truncate');
+aperture_R_final    = medfilt1(aperture_R_clean, w, 'omitnan', 'truncate');
 aperture_mean_final = mean([aperture_L_final, aperture_R_final], 2, 'omitnan');
 aperture_diff_final = aperture_L_final - aperture_R_final;
+gaze_x_final        = smoothdata(gaze_x_clean, 'sgolay', w);
+gaze_y_final        = smoothdata(gaze_y_clean, 'sgolay', w);
 
-% Savitzky-Golay filter for spatial gaze kinematics (preserves saccadic peak velocity)
-gaze_x_final = smoothdata(gaze_x_clean, 'sgolay', window_size);
-gaze_y_final = smoothdata(gaze_y_clean, 'sgolay', window_size);
-
-% Output matrix combining the final cleaned vectors
 cleaned_data_matrix = [t_sec, pupil_final, aperture_mean_final, aperture_diff_final, gaze_x_final, gaze_y_final];
 
 % =========================================================================
-% 9. Visualization: Raw vs. Cleaned Data Vectors
+% 8. Visualization: Raw vs. Cleaned Data Vectors
 % =========================================================================
-
 figure('Name', 'Eye Data Processing: Raw vs Cleaned', 'Position', [100, 100, 800, 1400]);
 
-% Panel 1: Pupil Diameter
 subplot(6,1,1); hold on;
 plot(t_sec, pupil_raw, 'k.');
 plot(t_sec, pupil_final, 'r-', 'LineWidth', 1);
-title('Pupil Diameter');
-ylabel('Diameter [mm]');
-legend('Raw', 'Cleaned', 'Location', 'best');
-grid on; hold off;
+title('Pupil Diameter'); ylabel('Diameter [mm]');
+legend('Raw', 'Cleaned', 'Location', 'best'); grid on; hold off;
 
-% Panel 2: Eyelid Aperture (Mean)
 subplot(6,1,2); hold on;
 plot(t_sec, aperture_mean_raw, 'k.');
 plot(t_sec, aperture_mean_final, 'r-', 'LineWidth', 1);
-title('Mean Eyelid Aperture (L/R Combined)');
-ylabel('Aperture [mm]');
+title('Mean Eyelid Aperture (L/R Combined)'); ylabel('Aperture [mm]');
 grid on; hold off;
 
-% Panel 3: Eyelid Aperture (Difference)
 subplot(6,1,3); hold on;
 plot(t_sec, aperture_diff_raw, 'k.');
 plot(t_sec, aperture_diff_final, 'r-', 'LineWidth', 1);
-title('Eyelid Aperture Difference (Left - Right)');
-ylabel('Difference [mm]');
+title('Eyelid Aperture Difference (Left - Right)'); ylabel('Difference [mm]');
 grid on; hold off;
 
-% Panel 4: Gaze X
 subplot(6,1,4); hold on;
 plot(t_sec, gaze_x_raw, 'k.');
 plot(t_sec, gaze_x_final, 'r-', 'LineWidth', 1);
-title('Gaze X');
-ylabel('Position [px]');
-grid on; hold off;
+yline(params.gaze_x_bounds_px, 'b--', 'LineWidth', 0.8);
+title('Gaze X'); ylabel('Position [px]');
+ylim([0 params.sensor_width_px]); grid on; hold off;
 
-% Panel 5: Gaze Y
 subplot(6,1,5); hold on;
 plot(t_sec, gaze_y_raw, 'k.');
 plot(t_sec, gaze_y_final, 'r-', 'LineWidth', 1);
-title('Gaze Y');
-ylabel('Position [px]');
-grid on; hold off;
+yline(params.gaze_y_bounds_px, 'b--', 'LineWidth', 0.8);
+title('Gaze Y'); ylabel('Position [px]');
+ylim([0 params.sensor_height_px]); grid on; hold off;
 
-% Panel 6: Raw Blinks
 subplot(6,1,6); hold on;
+area(t_sec, double(is_blink_merged), 'FaceColor', [0.85 0.90 1.0], 'EdgeColor', 'none');
 plot(t_sec, is_blink_raw, 'k-', 'LineWidth', 1.5);
-title('Raw Blink Events');
-xlabel('Time [s]');
-ylabel('Blink Active');
-ylim([-0.1 1.1]);
-grid on; hold off;
+plot(t_sec, is_blink_inferred_raw, 'r-', 'LineWidth', 1.5);
+plot(t_sec, is_blink_aperture_raw, 'g-', 'LineWidth', 1.2);
+plot(t_sec, is_blink_ap_transient_raw, 'm-', 'LineWidth', 1.2);
+plot(t_sec, is_gaze_oob, 'b-', 'LineWidth', 1.0);
+title('Events (Shaded: Merged Blink, K: Native, R: Pupil, G: Closed Lid, M: Lid Transient, B: Gaze OOB)');
+xlabel('Time [s]'); ylabel('Active');
+legend('Merged Blink Mask', 'Native (blinks.csv)', 'Inferred (Pupil)', 'Closed Aperture', 'Aperture Transient', 'Gaze OOB', 'Location', 'best');
+ylim([-0.1 1.1]); grid on; hold off;
+
+% =========================================================================
+% Local Helper Functions
+% =========================================================================
+function padded = padEvents(mask, t_ns, pad_pre_ns, pad_post_ns)
+    padded = false(size(mask));
+    d = diff([false; mask(:); false]);
+    starts = find(d == 1);
+    ends   = find(d == -1) - 1;
+    for k = 1:length(starts)
+        padded = padded | (t_ns >= (t_ns(starts(k)) - pad_pre_ns) & ...
+                           t_ns <= (t_ns(ends(k))   + pad_post_ns));
+    end
+end
+
+function bridged = bridgeShortGaps(mask, max_gap_samples)
+    bridged = mask;
+    d = diff([true; bridged(:); true]);
+    gap_starts = find(d == -1);
+    gap_ends   = find(d == 1) - 1;
+    for k = 1:length(gap_starts)
+        if gap_starts(k) > 1 && gap_ends(k) < length(bridged) && ...
+           (gap_ends(k) - gap_starts(k) + 1) <= max_gap_samples
+            bridged(gap_starts(k):gap_ends(k)) = true;
+        end
+    end
+end
+
+function vec = clampEdges(vec)
+    first_idx = find(~isnan(vec), 1, 'first');
+    last_idx  = find(~isnan(vec), 1, 'last');
+    if ~isempty(first_idx)
+        vec(1:first_idx-1) = vec(first_idx);
+        vec(last_idx+1:end)  = vec(last_idx);
+    end
+end
+
+function filled = imputeWithBlinkCap(vec, method, blink_mask, max_general_samples, max_blink_samples)
+    filled = fillmissing(vec, method, 'MaxGap', max_blink_samples);
+    is_nan = isnan(vec);
+    d = diff([false; is_nan(:); false]);
+    nan_starts = find(d == 1);
+    nan_ends   = find(d == -1) - 1;
+    for k = 1:length(nan_starts)
+        s = nan_starts(k);
+        e = nan_ends(k);
+        if (e - s + 1) > max_general_samples && ~any(blink_mask(s:e))
+            filled(s:e) = NaN;
+        end
+    end
+end
