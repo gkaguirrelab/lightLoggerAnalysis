@@ -2,7 +2,7 @@
 
 # How this file fits together
 # ---------------------------
-# The notebook chooses which functions to call; importing this module does
+# process_subjects runs the notebook stages through transformation; importing does
 # not run the pipeline. Python organizes files and recordings, the camera
 # utilities handle world data, and MATLAB handles much of the SPD analysis.
 #
@@ -52,13 +52,13 @@ from openpyxl.worksheet.worksheet import Worksheet
 # Construct the paths to our custom utility libraries
 light_loger_analysis_dir: str = str(pathlib.Path(__file__).parents[2]) 
 video_util_path: str = os.path.join(light_loger_analysis_dir, "code", "library", "matlabIO", "python_libraries")
-virtual_foveation_util_path: str = os.path.join(light_loger_analysis_dir, "code", "applyVirtualFoveation", "pythonCode")
+align_sensors_util_path: str = os.path.join(light_loger_analysis_dir, "code", "alignSensors", "pythonCode")
 spd_util_path: str = os.path.join(light_loger_analysis_dir, "code", "analyzeSPD", "pythonCode")
 eye_tracking_util_path: str = os.path.join(light_loger_analysis_dir, "code", "analyzeEyeTracking", "pythonCode")
 sensor_utility_path: str = os.path.join(light_loger_analysis_dir, "code", "library", "sensor_utility")
 local_llm_util_path: str = os.path.join(light_loger_analysis_dir, "code", "library")
 
-custom_library_paths: list[str] = (light_loger_analysis_dir, video_util_path, virtual_foveation_util_path, spd_util_path, sensor_utility_path, eye_tracking_util_path, local_llm_util_path)
+custom_library_paths: list[str] = (light_loger_analysis_dir, video_util_path, align_sensors_util_path, spd_util_path, sensor_utility_path, eye_tracking_util_path, local_llm_util_path)
 assert all(os.path.exists(path) for path in custom_library_paths)
 
 for path in custom_library_paths:
@@ -67,11 +67,142 @@ for path in custom_library_paths:
 # Import the custom libraries
 import sensors_utility
 import video_io 
-import virtual_foveation
+import align_sensors
 import spd_util
 import world_util
 import cleanEyeTracking
 import local_llm_util
+
+
+def process_subjects(
+    subjects_and_activities_to_process: dict[int, set[str]] | None=None,
+    subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
+    overwrite_existing: bool=False,
+    verbose: bool=True,
+    *,
+    raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+    processing_dir: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+    data_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+    n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
+    demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
+) -> None:
+    """Run the notebook's processing stages through world/MS transformation.
+
+    For each subject: generate world videos, map gaze, clean eye data,
+    populate FLIC_data, then transform before moving to the next subject.
+    Integrity checks and the later virtual-foveation/SPD stages are excluded.
+    Exceptions stop the pipeline before subsequent stages are run.
+
+    Args:
+        subjects_and_activities_to_process: Numeric subject IDs mapped to activity
+            sets. None selects all subjects and activities from the spreadsheets.
+        subjects_and_activities_to_skip: Subject/activity pairs to exclude.
+            Skip pairs take precedence; neither input dictionary is modified.
+        overwrite_existing: Replace existing outputs in every stage when True.
+        verbose: Show a subject tqdm loop, stage progress, and eye-cleaning plots.
+            The pipeline saves the comparison PDF for collection even in quiet runs.
+        raw_dir: Directory containing the already acquired raw recordings.
+        processing_dir: Shared output root for videos, mapping, and transformation.
+        data_dir: Destination experiment directory for collected eye data.
+        n_workers: Number of workers for world-frame imputation.
+        demosaic_n_workers: Number of workers for world-frame demosaicing.
+
+    Returns:
+        None.
+
+    Raises:
+        AssertionError: No subject/activity pairs survive filtering.
+
+    Notes:
+        Destination roots must already exist. Selection is resolved once for
+        all stages. Exceptions stop processing before subsequent stages run.
+
+    World-video settings match the notebook (digital gain and missing-frame
+    filling enabled; calibration corrections and debayering disabled). The
+    final transformation retains its world and joint MS processing. Set both
+    worker counts to 1 for serial transformation.
+    """
+    # First, resolve the requested subjects and activities for the entire pipeline.
+    selected_subjects_and_activities: dict[int, set[str]] = _get_desired_subjects_and_activities(
+        subjects_and_activities_to_process, subjects_and_activities_to_skip
+    )
+
+    # Process all stages for one subject before moving on to the next subject.
+    subject_ids: list[int] = natsorted(selected_subjects_and_activities.keys())
+    subject_iterator: Iterable[int] = (
+        tqdm(subject_ids, desc="Processing Subjects", leave=True)
+        if verbose else subject_ids
+    )
+
+    for subject_id in subject_iterator:
+        # Pass only this subject and its selected activities to each stage.
+        subject_and_activities: dict[int, set[str]] = {
+            subject_id: selected_subjects_and_activities[subject_id]
+        }
+
+        # Generate the world videos for a given subject 
+        # We specifically want it to have digital gain and filled 
+        # frames. That's all we want so that it can later be used by 
+        # the egocentric video mapper
+        generate_world_videos(
+            src_dir=raw_dir,
+            dst_dir=processing_dir,
+            subjects_and_activities_to_process=subject_and_activities,
+            overwrite_existing=overwrite_existing,
+            verbose=verbose,
+            apply_digital_gain=True,
+            apply_color_weights=False,
+            debayer_images=False,
+            apply_floor_ceiling=False,
+            apply_fielding_function=False,
+            linearize_camera_responsivity=False,
+            fill_missing_frames=True,
+        )
+
+        # Map Neon gaze into the world-camera videos 
+        # by aligning the two videos in time
+        generate_egocentric_mapper_results(
+            src_dir=raw_dir,
+            dst_dir=processing_dir,
+            subjects_and_activities_to_process=subject_and_activities,
+            overwrite_existing=overwrite_existing,
+            verbose=verbose,
+        )
+
+        # Clean the eye measurements and mapped gaze for each recording.
+        clean_eye_data(
+            src_dir=raw_dir,
+            dst_dir=processing_dir,
+            subjects_and_activities_to_process=subject_and_activities,
+            overwrite_existing=overwrite_existing,
+            verbose=verbose,
+            save_comparison_plot=True,
+        )
+
+        # Then, run the world transformation pipeline on the world data
+        run_transformation_pipeline(
+            src_dir=raw_dir,
+            dst_dir=processing_dir,
+            subjects_and_activities_to_process=subject_and_activities,
+            overwrite_existing=overwrite_existing,
+            verbose=verbose,
+            n_workers=n_workers,
+            demosaic_n_workers=demosaic_n_workers,
+        )
+
+        # Lastly lightweight, non-identifiable over to DropBox 
+        # for viewing and manipulation for those not connected 
+        # to the NAS.
+        populate_FLIC_data(
+            raw_dir_path=raw_dir,
+            processing_dir_path=processing_dir,
+            data_dir_path=data_dir,
+            subjects_and_activities_to_process=subject_and_activities,
+            overwrite_existing=overwrite_existing,
+            verbose=verbose,
+        )
+
+    return
 
 
 def get_subject_ids(FLIC_subject_dir: str="/Users/zacharykelly/Library/CloudStorage/Dropbox-Aguirre-BrainardLab/Zachary Kelly/FLIC_subject/scriptedIndoorOutdoor_2026_photophobia") -> dict[int, int | None]:
@@ -83,8 +214,12 @@ def get_subject_ids(FLIC_subject_dir: str="/Users/zacharykelly/Library/CloudStor
     dataframe at its first empty subject ID. Unusable subjects are skipped.
     """
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(FLIC_subject_dir), f"FLIC subject dir path: {FLIC_subject_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(FLIC_subject_dir)):
+        raise FileNotFoundError(f'FLIC subject dir path: {FLIC_subject_dir} does not exist')
+
+    if(not os.path.isdir(FLIC_subject_dir)):
+        raise NotADirectoryError(f"Expected a directory: {FLIC_subject_dir}")
 
     # Map each numeric subject ID to its age in years.
     subject_ids: dict[int, int | None] = {}
@@ -116,7 +251,7 @@ def get_subject_ids(FLIC_subject_dir: str="/Users/zacharykelly/Library/CloudStor
     # Next, we need to join these two dataframes on the Subject ID column, then only select the usable ones 
     # We do an inner join because we only want subjects that actually had sessions
     non_test_subjects_joined: pd.DataFrame = pd.merge(non_test_subject_summary, non_test_subject_sessions, on="Subject ID", how="inner") 
-    non_test_subjects_joined = non_test_subjects_joined[non_test_subjects_joined["Usable"].str.strip() == "yes"]
+    non_test_subjects_joined = non_test_subjects_joined[non_test_subjects_joined["Usable"].str.strip().str.lower() == "yes"]
 
     relevant_cols_df: pd.DataFrame = non_test_subjects_joined[["Subject ID", "Age", "Usable"]]
 
@@ -189,8 +324,12 @@ def get_activity_names(FLIC_subject_dir: str="/Users/zacharykelly/Library/CloudS
         of activity name strings otherwise.
     """
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(FLIC_subject_dir), f"FLIC subject dir path: {FLIC_subject_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(FLIC_subject_dir)):
+        raise FileNotFoundError(f'FLIC subject dir path: {FLIC_subject_dir} does not exist')
+
+    if(not os.path.isdir(FLIC_subject_dir)):
+        raise NotADirectoryError(f"Expected a directory: {FLIC_subject_dir}")
     
     # Use the current activity workbook name exactly.
     # First, let's read the activity definitions for this experiment.
@@ -346,12 +485,13 @@ def get_pupil_cloud_apikey() -> str:
     with open(api_key_path, "r") as f:
         return f.readline().strip()
 
-def populate_FLIC_data(raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+def populate_FLIC_data(raw_dir_path: str,
+                       processing_dir_path: str,
                        data_dir_path: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                        subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                        subjects_and_activities_to_process: dict[int, set[str]] | None=None,
                        overwrite_existing: bool=False,
-                       verbose: bool=False
+                       verbose: bool=False,
                        ) -> None:
     """Collect eye data for every recording in the selected subjects and activities.
 
@@ -361,8 +501,7 @@ def populate_FLIC_data(raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOut
         subjects_and_activities_to_skip: Subject/activity pairs to exclude;
             None skips nothing. Overlapping pairs warn and are excluded.
         raw_dir_path: Experiment directory containing raw FLIC subject folders.
-            The processing path is obtained by replacing FLIC_raw with
-            FLIC_processing in this path.
+        processing_dir_path: Experiment directory containing the processed recordings.
         data_dir_path: Destination experiment directory. Files are saved under
             FLIC_<four-digit ID>/<activity>/<recording number>/eyeData.
         overwrite_existing: Replace existing destination files when True.
@@ -376,7 +515,7 @@ def populate_FLIC_data(raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOut
         Subject, activity, recording, and eyeData directories are created as needed.
         Pairs in both dictionaries are warned about and skipped.
         All raw measurements, mapped gaze, cleaned data, the comparison PDF,
-        and cleaning/mapper metadata must exist before any files are copied
+        and cleaning/mapper metadata must exist before files are copied
         for a recording. Missing files raise AssertionError; ambiguous raw
         exports raise ValueError.
         Files retain their names and timestamps. Existing files are skipped
@@ -387,16 +526,26 @@ def populate_FLIC_data(raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOut
     subjects_and_activities_to_process = _get_desired_subjects_and_activities(
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
-    # Assert that the raw and data directories actually exist
-    assert os.path.exists(raw_dir_path), f"Raw dir path: {raw_dir_path} does not exist"
-    assert os.path.exists(data_dir_path), f"Data dir path: {data_dir_path} does not exist"
+    # Check that the raw and data directories actually exist
+    if(not os.path.exists(raw_dir_path)):
+        raise FileNotFoundError(f'Raw dir path: {raw_dir_path} does not exist')
+
+    if(not os.path.isdir(raw_dir_path)):
+        raise NotADirectoryError(f"Expected a directory: {raw_dir_path}")
+
+    if(not os.path.exists(data_dir_path)):
+        raise FileNotFoundError(f'Data dir path: {data_dir_path} does not exist')
+
+    if(not os.path.isdir(data_dir_path)):
+        raise NotADirectoryError(f"Expected a directory: {data_dir_path}")
 
 
-    # Derive the matching processing directory from the raw experiment path.
-    processing_dir_path: str = raw_dir_path.replace("FLIC_raw", "FLIC_processing")
+    # Check that the matching processing directory exists too
+    if(not os.path.exists(processing_dir_path)):
+        raise FileNotFoundError(f'Processing dir path: {processing_dir_path} does not exist')
 
-    # Assert that the matching processing directory exists too
-    assert os.path.exists(processing_dir_path), f"Processing dir path: {processing_dir_path} does not exist"
+    if(not os.path.isdir(processing_dir_path)):
+        raise NotADirectoryError(f"Expected a directory: {processing_dir_path}")
 
 
     # Get the subject paths for the subjects we want to process
@@ -479,8 +628,9 @@ def populate_FLIC_data(raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOut
                     os.path.join(mapper_dir, filename)
                     for filename in (
                         "alternative_camera_gaze.csv", "cleaned_eye_data.csv",
-                        "eye_cleaned_vs_raw.pdf", "eye_cleaning_metadata.pkl",
+                        "eye_cleaning_metadata.pkl",
                         "egocentric_mapper_metadata.pkl",
+                        "eye_cleaned_vs_raw.pdf",
                     )
                 )
 
@@ -507,6 +657,10 @@ def populate_FLIC_data(raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOut
 
                     # Copy the file
                     shutil.copy2(eye_data_path, destination_path)
+
+
+
+                # Next, we will handle GKA data. 
                 
     return
 
@@ -547,9 +701,18 @@ def generate_world_videos(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdo
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
 
     # First, let's find all of the subjects in this experiment
     # First, let's select the raw recordings we want to convert. We keep the
@@ -683,9 +846,18 @@ def generate_egocentric_mapper_results(src_dir: str="/Volumes/FLIC_raw/NEWscript
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     
     # First, let's find all of the subjects in this experiment
     # Here, we need two inputs for the SAME recording attempt: the raw Neon
@@ -811,7 +983,7 @@ def generate_egocentric_mapper_results(src_dir: str="/Volumes/FLIC_raw/NEWscript
                         print(f"Temp: {temp_output_dir}")
                         print(f"Output: {neon_output_dir}")
 
-                    virtual_foveation.run_egocentric_video_mapper(
+                    align_sensors.run_egocentric_video_mapper(
                         neon_timeseries_dir=neon_timeseries_dir,
                         alternative_vid_path=world_video_path,
                         output_dir=temp_output_dir,
@@ -844,83 +1016,85 @@ def generate_egocentric_mapper_results(src_dir: str="/Volumes/FLIC_raw/NEWscript
     return 
 
 def _align_gaze_to_raw_world_frames(
-    recording_path: str, mapper_dir: str, raw_neon_dir: str | None = None,
+    recording_path: str,
+    mapper_dir: str,
+    raw_neon_dir: str ,
 ) -> np.ndarray:
-    """Return nearest cleaned gaze for each observed world frame, in raw order.
+    """Find the nearest cleaned gaze sample for each recorded world frame.
 
-    Anchor the first raw frame to the first alternative-camera timestamp.
-    Raw elapsed nanoseconds retain dropped-frame gaps, so dummy video frames
-    never acquire rows here. This assumes the mapper video starts at the first
-    raw frame and the clocks differ by a constant offset (no clock drift).
-    Ties select the earlier gaze sample; samples marked NaN remain invalid.
-    Frames outside cleaned gaze coverage receive NaN rather than extrapolation.
+    Args:
+        recording_path: Raw GKA recording-number directory.
+        mapper_dir: Directory containing the mapper exports and cleaned gaze.
+        raw_neon_dir: Raw Neon export or recording-number directory. Defaults
+            to the matching Neon attempt under the same activity as GKA.
+
+    Returns:
+        An (N, 2) array of gaze x and y in pixels, in stored frame order.
+
+    Notes:
+        Matching uses GKA seconds. Ties use the earlier gaze sample. Frames
+        outside gaze coverage use the first or last gaze sample. Invalid gaze
+        measurements retain their NaN values.
     """
-    world_files = sensors_utility.group_sensors_files(recording_path)["W"]
-    timestamp_chunks = []
-    for metadata_path, data_path in world_files:
-        metadata = np.load(metadata_path, mmap_mode="r")
-        frames = np.load(data_path, mmap_mode="r")
-        if metadata.ndim != 2 or metadata.shape[1] not in (4, 6):
-            raise ValueError(f"Invalid world metadata shape: {metadata_path}")
-        if len(metadata) != len(frames):
-            raise ValueError(f"Frame/metadata length mismatch: {data_path}")
-        timestamp_chunks.append(np.asarray(metadata[:, 0]))
-    if not timestamp_chunks or not any(len(t) for t in timestamp_chunks):
-        raise ValueError(f"No raw world frames: {recording_path}")
-    raw_ns = np.concatenate(timestamp_chunks)
 
-    camera_ns = pd.read_csv(
-        os.path.join(mapper_dir, "alternative_camera_timestamps.csv"),
-        usecols=["timestamp [ns]"],
-    )["timestamp [ns]"].to_numpy()
-    gaze = pd.read_csv(os.path.join(mapper_dir, "cleaned_eye_data.csv"))
-    if "timestamp [ns]" in gaze:
-        gaze_ns = gaze["timestamp [ns]"].to_numpy()
-    else:
-        # The cleaner exports elapsed seconds from the first mapped gaze sample
-        # within eye-state coverage, not from the first camera or gaze sample.
-        # Reproduce its overlap mask to recover the original row timestamps.
-        if "time [s]" not in gaze or raw_neon_dir is None:
-            raise ValueError("Cleaned gaze needs timestamp [ns], or time [s] and raw_neon_dir")
-        eye_paths = [os.path.join(root, "3d_eye_states.csv")
-                     for root, _, names in os.walk(raw_neon_dir)
-                     if "3d_eye_states.csv" in names]
-        if len(eye_paths) != 1:
-            raise ValueError(f"Expected one 3d_eye_states.csv beneath {raw_neon_dir}; found {len(eye_paths)}")
-        eye_ns = pd.read_csv(eye_paths[0], usecols=["timestamp [ns]"])["timestamp [ns]"].to_numpy(dtype=float)
-        mapped_ns = pd.read_csv(
-            os.path.join(mapper_dir, "alternative_camera_gaze.csv"),
-            usecols=["timestamp [ns]"],
-        )["timestamp [ns]"].to_numpy(dtype=float)
-        if not len(eye_ns) or not len(mapped_ns):
-            raise ValueError("Cannot recover cleaned gaze timestamps from empty source timelines")
-        gaze_ns = mapped_ns[(mapped_ns >= max(mapped_ns[0], eye_ns[0]))
-                            & (mapped_ns <= min(mapped_ns[-1], eye_ns[-1]))]
-        if (not len(gaze_ns) or len(gaze_ns) != len(gaze)
-                or not np.allclose(gaze["time [s]"].to_numpy(dtype=float),
-                                   (gaze_ns - gaze_ns[0]) / 1e9, rtol=0, atol=1e-9)):
-            raise ValueError("Cleaned gaze time [s] does not match the mapped gaze/eye-state overlap; regenerate cleaned_eye_data.csv")
-    for name, times in (("Raw world", raw_ns), ("Alternative camera", camera_ns),
-                        ("Cleaned gaze", gaze_ns)):
-        if not len(times) or not np.all(np.isfinite(times)) or np.any(times[1:] <= times[:-1]):
-            raise ValueError(f"{name} timestamps must be nonempty, finite, and strictly increasing")
-
-    # Subtract origins before conversion to float to retain integer-nanosecond
-    # precision even when the CSV timestamps are large Unix epoch values.
-    frame_elapsed_ns = (raw_ns - raw_ns[0]).astype(np.float64)
-    gaze_elapsed_ns = (gaze_ns - camera_ns[0]).astype(np.float64)
-    right = np.searchsorted(gaze_elapsed_ns, frame_elapsed_ns)
-    left = np.clip(right - 1, 0, len(gaze_ns) - 1)
-    right = np.clip(right, 0, len(gaze_ns) - 1)
-    nearest = np.where(
-        np.abs(frame_elapsed_ns - gaze_elapsed_ns[left])
-        <= np.abs(gaze_elapsed_ns[right] - frame_elapsed_ns), left, right,
+    # First, let's get the timestamps for the frames that we actually recorded.
+    # The mapper uses filled frames for alignment, but only stored frames need gaze
+    gka_world_time_s: np.ndarray = world_util.world_timestamps_from_chunks(
+        recording_path, fill_missing_frames=False,
     )
-    aligned = gaze[["gaze x [px]", "gaze y [px]"]].to_numpy(dtype=np.float64)[nearest]
-    outside = ((frame_elapsed_ns < gaze_elapsed_ns[0])
-               | (frame_elapsed_ns > gaze_elapsed_ns[-1]))
-    aligned[outside] = np.nan
-    return aligned
+    if(len(gka_world_time_s) == 0 or not np.all(np.isfinite(gka_world_time_s))
+            or np.any(gka_world_time_s[1:] <= gka_world_time_s[:-1])):
+        raise ValueError(f"Invalid stored world timestamps: {recording_path}")
+
+    # Check that the recorded image count agrees with the timestamp vector
+    frame_count: int = sum(
+        len(np.load(data_path, mmap_mode="r"))
+        for _, data_path in sensors_utility.group_sensors_files(recording_path)["W"]
+    )
+    if(frame_count != len(gka_world_time_s)):
+        raise ValueError(f"Frame/metadata length mismatch: {recording_path}")
+
+    # Load the cleaned measurements and recover the Neon timestamp of each row
+    gaze: pd.DataFrame = pd.read_csv(os.path.join(mapper_dir, "cleaned_eye_data.csv"))
+    gaze_neon_time_ns: np.ndarray = gaze["timestamp [ns]"].to_numpy()
+
+    if(len(gaze_neon_time_ns) == 0 or not np.all(np.isfinite(gaze_neon_time_ns)) or np.any(gaze_neon_time_ns[1:] <= gaze_neon_time_ns[:-1])):
+        raise ValueError("Cleaned gaze timestamps must be nonempty, finite, and strictly increasing")
+
+    # Let's use the filled world timeline to convert each Neon stream to GKA
+    # seconds. Keep the cleaned gaze separate from the full mapped gaze export
+    raw_files: tuple[str] = ("3d_eye_states.csv", "gaze.csv", "blinks.csv", "world_timestamps.csv")
+
+    # In this case, we only need the world camera timestamps from GKA
+    gka_files: dict[str, str | None] = {
+        "world": recording_path,
+        "ms": None,
+    }
+
+    # For Neon, pass the export directories and the cleaned gaze timestamps
+    neon_files: dict[str, dict[str, str | np.ndarray]] = {
+        "raw": {filename: raw_neon_dir for filename in raw_files},
+        "egocentric_video_mapper_results": {
+            "alternative_camera_timestamps.csv": mapper_dir,
+            "alternative_camera_gaze.csv": mapper_dir,
+            "cleaned_eye_data.csv": gaze_neon_time_ns,
+        },
+    }
+
+    aligned: dict = align_sensors.align_timestamps(gka=gka_files, neon=neon_files)
+    gaze_gka_time_s: np.ndarray = aligned["neon"]["egocentric_video_mapper_results"]["cleaned_eye_data.csv"]
+
+    # Save one gaze position for every stored frame
+    gaze_xy: np.ndarray = np.empty((len(gka_world_time_s), 2), dtype=float)
+    cleaned_gaze_xy: np.ndarray = gaze[["gaze x [px]", "gaze y [px]"]].to_numpy(dtype=float)
+
+    for frame_index, frame_time_s in enumerate(gka_world_time_s):
+        # Find the gaze sample closest to this frame. If two samples are
+        # equally close, argmin gives us the earlier one
+        nearest_index: int = int(np.argmin(np.abs(gaze_gka_time_s - frame_time_s)))
+        gaze_xy[frame_index] = cleaned_gaze_xy[nearest_index]
+
+    return gaze_xy
 
 
 def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026",
@@ -947,9 +1121,18 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
 
     # Retrieve the ages of all subjects. We will need this for the transformation 
     # pipeline 
@@ -1054,7 +1237,8 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
                    overwrite_existing: bool=False,
                    subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                    subjects_and_activities_to_process: dict[int, set[str]] | None=None,
-                   verbose: bool=True
+                   verbose: bool=True,
+                   save_comparison_plot: bool | None=None
                    ) -> None:
     """Save cleaned eye data and settings in Neon/<attempt>/egocentric_mapper_results.
 
@@ -1066,16 +1250,29 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
     unless overwrite_existing=True; incomplete outputs are regenerated together.
     verbose defaults to True and shows progress
     plus Geoff's six-panel comparison, saved as eye_cleaned_vs_raw.pdf beside
-    the CSV. Raw CSVs are located beneath timeseries_and_video_export.
+    the CSV. save_comparison_plot overrides whether the PDF is saved.
+    Raw CSVs are located beneath timeseries_and_video_export.
     """
+
+    if save_comparison_plot is None:
+        save_comparison_plot = verbose
 
     subjects_and_activities_to_process = _get_desired_subjects_and_activities(
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Select subjects using the same filters and ordering as the mapper stage.
     subject_paths: list[str] = natsorted([
         subject_path
@@ -1140,7 +1337,7 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
                 # Skip only when all requested outputs exist. Older recordings
                 # with a CSV but no saved settings need to be cleaned again.
                 required_output_paths: list[str] = [output_path, metadata_path]
-                if verbose:
+                if save_comparison_plot:
                     required_output_paths.append(plot_path)
 
                 if not overwrite_existing and all(os.path.isfile(path) for path in required_output_paths):
@@ -1172,7 +1369,7 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
                 cleaned_data, cleaning_metadata = cleanEyeTracking.clean_eye_data(
                     raw_neon_path, mapper_dir,
                     verbose=verbose,
-                    plot_output_path=plot_path if verbose else None,
+                    plot_output_path=plot_path if save_comparison_plot else None,
                 )
                 # Silent batch runs do not retain the in-memory comparison.
                 # The browser keeps its own figure alive for interactive use.
@@ -1228,9 +1425,18 @@ def generate_virtually_foveated_videos(src_dir: str="/Volumes/FLIC_raw/NEWscript
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     
     # Here, Python selects the subject/activity and the requested video types.
     # MATLAB does the projection and virtual foveation. We start one MATLAB
@@ -1371,9 +1577,18 @@ def generate_spds(src_dir: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoo
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     
     # Now, we will calculate SPDs from the processed videos. Python handles
     # selection and temporary copies; processSPDs in MATLAB does the analysis.
@@ -1512,9 +1727,18 @@ def group_spds_per_subject(src_dir: str="/Users/zacharykelly/Aguirre-Brainard La
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we collect existing SPD file paths into the requested activity groups
     # for ONE subject at a time. We are assembling inputs for groupSPDs, rather
     # than recalculating spectra from videos. The bounds come from the selected
@@ -1677,9 +1901,18 @@ def group_spds_across_subjects(src_dir: str="/Users/zacharykelly/Aguirre-Brainar
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # This version starts from the already averaged acrossSubjects results.
     # We collect those activity files into groups, then send the grouped paths
     # to MATLAB. The original subject directories are used to establish plot
@@ -1811,9 +2044,18 @@ def adjust_spd_axes_copy(src_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab 
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we redraw existing SPD results using the plotSPDs_copy routine.
     # The map color limits are found per subject, while frequency and spectral
     # power limits are shared across subjects. No video processing is repeated.
@@ -1976,9 +2218,18 @@ def adjust_spd_axes(src_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropb
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we redraw existing SPD results using the plotSPDs routine.
     # The map color limits are found per subject, while frequency and spectral
     # power limits are shared across subjects. combine_figures chooses whether
@@ -2573,9 +2824,18 @@ def generate_spds_across_subject(src_dir: str="/Users/zacharykelly/Aguirre-Brain
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Now, we will combine subjects while keeping activities separate.
     # For each activity, we gather the contributing subject IDs and let MATLAB
     # process the existing SPD results. The older output convention here is
@@ -2744,9 +3004,18 @@ def generate_spds_across_groups(src_dir: str="/Users/zacharykelly/Aguirre-Braina
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we start from the already averaged acrossSubjects activity files.
     # For each group and projection type, MATLAB combines the group's activities.
     # This is a second averaging stage, after the across-subject results exist.
@@ -2875,9 +3144,18 @@ def generate_spds_across_all(src_dir: str="/Users/zacharykelly/Aguirre-Brainard 
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we combine all selected activities from the acrossSubjects folder.
     # MATLAB receives those existing results and writes an acrossAll output
     # for each projection type. The raw videos are not needed for this stage.
@@ -2980,9 +3258,18 @@ def generate_mean_spds(src_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dr
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # First, let's gather the existing SPD paths, keeping color modes separate.
     # The dimension selects which level we collapse: subject gives one mean
     # per activity, and activity gives one mean per subject. The combined
@@ -3142,9 +3429,18 @@ def combine_spds(src_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we put multiple color modes into comparison figures. Before handing
     # anything to MATLAB, we require the selected modes to have matching subjects,
     # activities, and projection files. This prevents a comparison from silently
@@ -3322,9 +3618,18 @@ def plot_mean_spds(src_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbo
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we plot means that generate_mean_spds has already saved.
     # Only acrossSubject is implemented below; the other named dimensions
     # raise NotImplementedError. The nested dictionary carries file paths
@@ -3469,8 +3774,12 @@ def rename_world_recordings(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOut
       verbose            print progress
     """
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
     
     # First, let's find all of the subjects in this experiment
     # This is a layout conversion for older recordings. We rename the matching
@@ -3594,8 +3903,12 @@ def verify_data_integrity(src_dir: str = "/Volumes/FLIC_raw/NEWscriptedIndoorOut
         fields["description"] = description.group(1).strip() if description else ""
         return fields
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
 
     # If we desire an output path, we need to check it's a supported variety 
     if(output_path is not None):
@@ -4229,8 +4542,17 @@ def verify_processed_integrity(raw_dir: str= "/Volumes/FLIC_raw/NEWscriptedIndoo
         )
     
     # Let's first assert that the raw and processing dirs do exist
-    assert os.path.exists(raw_dir), f"Raw dir path: {raw_dir} does not exist"
-    assert os.path.exists(processing_dir), f"Processing dir path: {processing_dir} does not exist"
+    if(not os.path.exists(raw_dir)):
+        raise FileNotFoundError(f'Raw dir path: {raw_dir} does not exist')
+
+    if(not os.path.isdir(raw_dir)):
+        raise NotADirectoryError(f"Expected a directory: {raw_dir}")
+
+    if(not os.path.exists(processing_dir)):
+        raise FileNotFoundError(f'Processing dir path: {processing_dir} does not exist')
+
+    if(not os.path.isdir(processing_dir)):
+        raise NotADirectoryError(f"Expected a directory: {processing_dir}")
 
 
     # If we desire an output path, we need to check it's a support  ed variety 
@@ -4555,8 +4877,12 @@ def verify_neon_integrity(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdo
       verbose   print additional diagnostics
     """
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
     
     # First, let's find all of the subjects in this experiment
     # Check the timeseries export of each numbered Neon attempt, including
@@ -4654,9 +4980,18 @@ def verify_world_neon_pairing(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorO
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(raw_dir), f"Raw dir path: {raw_dir} does not exist"
-    assert os.path.exists(processing_dir), f"Processing dir path: {processing_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(raw_dir)):
+        raise FileNotFoundError(f'Raw dir path: {raw_dir} does not exist')
+
+    if(not os.path.isdir(raw_dir)):
+        raise NotADirectoryError(f"Expected a directory: {raw_dir}")
+
+    if(not os.path.exists(processing_dir)):
+        raise FileNotFoundError(f'Processing dir path: {processing_dir} does not exist')
+
+    if(not os.path.isdir(processing_dir)):
+        raise NotADirectoryError(f"Expected a directory: {processing_dir}")
     # Here, we show the opening scene from both cameras for visual inspection.
     # The returned True values mark visited activities; there is no automatic
     # image comparison or pass/fail decision. This helper still expects the
@@ -4802,9 +5137,18 @@ def generate_tag_task_start_ends(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndo
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we assume the task occupies the LAST task_length_seconds of the
     # world video, and the preceding frames belong to the tag period.
     # All saved frame numbers are one-based and inclusive for MATLAB.
@@ -4929,8 +5273,12 @@ def verify_virtually_foveated_video_integrity(src_dir: str="/Volumes/FLIC_proces
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
     # First, let's check that the expected output videos are present, then
     # inspect the task videos. These are assertions, so the first failed
     # check stops this function instead of producing a complete issues report.
@@ -5024,9 +5372,18 @@ def transfer_light_logger_recordings(src_dir: str="/Volumes/T7 Shield",
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(src_dir), f"Source dir path: {src_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(src_dir)):
+        raise FileNotFoundError(f'Source dir path: {src_dir} does not exist')
+
+    if(not os.path.isdir(src_dir)):
+        raise NotADirectoryError(f"Expected a directory: {src_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # First, let's turn the SSD folder names into subject/activity/attempt keys.
     # We then apply the requested filters and copy every selected attempt.
     # The source data stay on the SSD; overwriting affects only the matching
@@ -5370,14 +5727,19 @@ def download_pupil_cloud_recordings(api_key: str,
 
     
     # First, we will get a list of all the recordings on pupil cloud
-    """Download every matching Pupil Cloud recording attempt.
+    """Fetch recording metadata and print both gaze offsets.
+
+    Archive downloads are temporarily commented out. Metadata saving still
+    respects overwrite_existing; offsets are fetched and printed on every call.
 
     Recording names are grouped by subject, activity, and their final numeric
     suffix. Every attempt is downloaded and extracted independently beneath
     ``FLIC_<subject>/<activity>/Neon/<recording_number>`` with separate
     ``timeseries_and_video_export`` and ``native_recording_data`` subfolders.
     Each format is skipped independently unless overwrite_existing is True.
-    ZIP-internal folders are preserved.
+    ZIP-internal folders are preserved. Each numbered recording folder also
+    contains cloud_metadata.pkl, which stores the recording response result
+    as a Python dictionary using dill.
 
     Args:
         subjects_and_activities_to_process: Subject IDs mapped to activity sets;
@@ -5399,8 +5761,12 @@ def download_pupil_cloud_recordings(api_key: str,
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # First, let's index the cloud recordings by subject, activity, and attempt.
     # After applying the filters, we stream each export to its numbered folder,
     # extract it there, and remove the ZIP after successful extraction.
@@ -5517,80 +5883,103 @@ def download_pupil_cloud_recordings(api_key: str,
                     neon_output_dir, str(recording_number)
                 )
 
-                # We will download both the timeseries + scene video endpoint, 
-                # as well as the "Native recording" endpoint. The former gives us 
-                # the data for the egocentric video mapper and the later includes
-                # the eye videos
+                # Save the recording details as a dictionary beside its exports.
+                metadata_path: pathlib.Path = pathlib.Path(recording_output_dir) / "cloud_metadata.pkl"
+                response: requests.Response = requests.get(
+                    f"{api_url}/workspaces/{workspace_id}/recordings/{recording_id}",
+                    headers={"api-key": api_key, "workspace_id": workspace_id},
+                )
+                response.raise_for_status()
+                cloud_metadata: dict = response.json()["result"]
+                if not isinstance(cloud_metadata, dict):
+                    raise TypeError(f"Expected a metadata dictionary for recording {recording_id}")
 
-                # Resume each format separately: an existing CSV export must not
-                # suppress the native download. Both preserve ZIP internal paths.
+                print(f"Recording: {activity_recording['name']}")
+                print(f"gaze_offset: {cloud_metadata.get('gaze_offset', 'Key not present')}")
+                print(f"android_gaze_offset: {cloud_metadata.get('android_gaze_offset', 'Key not present')}")
 
-                # Each tuple supplies three values for one download:
-                # folder: local subfolder beneath Neon/<recording_number>.
-                # endpoint: API route appended to /workspaces/<workspace_id>/.
-                # params: query parameters sent with the GET request;
-                #         ids selects this recording using its Cloud ID.
-                for folder, endpoint, params in (
-                    # Save the Cloud CSV timeseries and scene video in this folder.
-                    # recordings:raw-data-export requests that export format;
-                    # exclude=[] excludes nothing, so the scene video is included.
-                    ("timeseries_and_video_export", "recordings:raw-data-export",
-                     {"ids": [recording_id], "exclude": []}),
-                    
-                    # Save the native recording files (including eye videos) here.
-                    # recordings.zip requests the native recording archive;
-                    # only ids is needed to select which recording to download.
-                    ("native_recording_data", "recordings.zip",
-                     {"ids": [recording_id]}),
-                ):
-                    
-                    output_dir: pathlib.Path = pathlib.Path(recording_output_dir) / folder
-                    save_path: pathlib.Path = output_dir / "download.zip"
+                if not metadata_path.exists() or overwrite_existing:
+                    os.makedirs(recording_output_dir, exist_ok=True)
+                    metadata_file: BinaryIO
+                    with metadata_path.open("wb") as metadata_file:
+                        dill.dump(cloud_metadata, metadata_file)
 
-                    # If the output dir exists and is a directory
-                    # and we do not want to overwrite it, continue
-                    if (output_dir.exists() and output_dir.is_dir() ) and not overwrite_existing:
-                        continue
 
-                    # Keep the existing output until a new archive is extracted.
-                    # The temporary folder and ZIP are cleaned up on exit.
-                    output_dir.parent.mkdir(parents=True, exist_ok=True)
-                    staging: str
-                    with tempfile.TemporaryDirectory(prefix=".pupil-download-", dir=output_dir.parent) as staging:
-                        save_path = pathlib.Path(staging) / "download.zip"
-                        extracted_dir: pathlib.Path = pathlib.Path(staging) / "extracted"
-                        extracted_dir.mkdir()
+                # TEMPORARY: archive downloads are disabled while inspecting offsets.
+                # # We will download both the timeseries + scene video endpoint, 
+                # # as well as the "Native recording" endpoint. The former gives us 
+                # # the data for the egocentric video mapper and the later includes
+                # # the eye videos
 
-                        # Use the original streaming request: no network retry loop
-                        # or additional timeout. HTTP and connection errors propagate.
-                        recording_zip_url: str = f"{api_url}/workspaces/{workspace_id}/{endpoint}"
-                        response: requests.Response
-                        with requests.get(
-                            recording_zip_url, stream=True, params=params,
-                            headers={"api-key": api_key, "workspace_id": workspace_id},
-                        ) as response:
-                            response.raise_for_status()
-                            if verbose:
-                                print(f"Downloading: {subject_id_num} | {activity_name} | recording {recording_number} | {folder}")
+                # # Resume each format separately: an existing CSV export must not
+                # # suppress the native download. Both preserve ZIP internal paths.
 
-                            # Save the streamed response to the temporary ZIP,
-                            # one MiB at a time, without loading it all into memory.
-                            fd: BinaryIO
-                            chunk: bytes
-                            with save_path.open("wb") as fd:
-                                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                                    fd.write(chunk)
+                # # Each tuple supplies three values for one download:
+                # # folder: local subfolder beneath Neon/<recording_number>.
+                # # endpoint: API route appended to /workspaces/<workspace_id>/.
+                # # params: query parameters sent with the GET request;
+                # #         ids selects this recording using its Cloud ID.
+                # for folder, endpoint, params in (
+                #     # Save the Cloud CSV timeseries and scene video in this folder.
+                #     # recordings:raw-data-export requests that export format;
+                #     # exclude=[] excludes nothing, so the scene video is included.
+                #     ("timeseries_and_video_export", "recordings:raw-data-export",
+                #      {"ids": [recording_id], "exclude": []}),
 
-                        # Unpack the ZIP inside the temporary staging directory.
-                        # Keep the archive's internal folders as they are.
-                        zip_ref: zipfile.ZipFile
-                        with zipfile.ZipFile(save_path, "r") as zip_ref:
-                            zip_ref.extractall(extracted_dir)
+                #     # Save the native recording files (including eye videos) here.
+                #     # recordings.zip requests the native recording archive;
+                #     # only ids is needed to select which recording to download.
+                #     ("native_recording_data", "recordings.zip",
+                #      {"ids": [recording_id]}),
+                # ):
 
-                        # Replace this format's output only after extraction succeeds.
-                        if output_dir.exists():
-                            shutil.rmtree(output_dir)
-                        extracted_dir.rename(output_dir)
+                #     output_dir: pathlib.Path = pathlib.Path(recording_output_dir) / folder
+                #     save_path: pathlib.Path = output_dir / "download.zip"
+
+                #     # If the output dir exists and is a directory
+                #     # and we do not want to overwrite it, continue
+                #     if (output_dir.exists() and output_dir.is_dir() ) and not overwrite_existing:
+                #         continue
+
+                #     # Keep the existing output until a new archive is extracted.
+                #     # The temporary folder and ZIP are cleaned up on exit.
+                #     output_dir.parent.mkdir(parents=True, exist_ok=True)
+                #     staging: str
+                #     with tempfile.TemporaryDirectory(prefix=".pupil-download-", dir=output_dir.parent) as staging:
+                #         save_path = pathlib.Path(staging) / "download.zip"
+                #         extracted_dir: pathlib.Path = pathlib.Path(staging) / "extracted"
+                #         extracted_dir.mkdir()
+
+                #         # Use the original streaming request: no network retry loop
+                #         # or additional timeout. HTTP and connection errors propagate.
+                #         recording_zip_url: str = f"{api_url}/workspaces/{workspace_id}/{endpoint}"
+                #         response: requests.Response
+                #         with requests.get(
+                #             recording_zip_url, stream=True, params=params,
+                #             headers={"api-key": api_key, "workspace_id": workspace_id},
+                #         ) as response:
+                #             response.raise_for_status()
+                #             if verbose:
+                #                 print(f"Downloading: {subject_id_num} | {activity_name} | recording {recording_number} | {folder}")
+
+                #             # Save the streamed response to the temporary ZIP,
+                #             # one MiB at a time, without loading it all into memory.
+                #             fd: BinaryIO
+                #             chunk: bytes
+                #             with save_path.open("wb") as fd:
+                #                 for chunk in response.iter_content(chunk_size=1024 * 1024):
+                #                     fd.write(chunk)
+
+                #         # Unpack the ZIP inside the temporary staging directory.
+                #         # Keep the archive's internal folders as they are.
+                #         zip_ref: zipfile.ZipFile
+                #         with zipfile.ZipFile(save_path, "r") as zip_ref:
+                #             zip_ref.extractall(extracted_dir)
+
+                #         # Replace this format's output only after extraction succeeds.
+                #         if output_dir.exists():
+                #             shutil.rmtree(output_dir)
+                #         extracted_dir.rename(output_dir)
 
     return 
 
@@ -5624,10 +6013,24 @@ def generate_actigraphy_graphs(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
-    # Assert that the top-level directories actually exist
-    assert os.path.exists(raw_dir), f"Raw dir path: {raw_dir} does not exist"
-    assert os.path.exists(processing_dir), f"Processing dir path: {processing_dir} does not exist"
-    assert os.path.exists(dst_dir), f"Destination dir path: {dst_dir} does not exist"
+    # Check that the top-level directories actually exist
+    if(not os.path.exists(raw_dir)):
+        raise FileNotFoundError(f'Raw dir path: {raw_dir} does not exist')
+
+    if(not os.path.isdir(raw_dir)):
+        raise NotADirectoryError(f"Expected a directory: {raw_dir}")
+
+    if(not os.path.exists(processing_dir)):
+        raise FileNotFoundError(f'Processing dir path: {processing_dir} does not exist')
+
+    if(not os.path.isdir(processing_dir)):
+        raise NotADirectoryError(f"Expected a directory: {processing_dir}")
+
+    if(not os.path.exists(dst_dir)):
+        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+
+    if(not os.path.isdir(dst_dir)):
+        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
     # Here, we gather Neon motion and eye data together with the processed
     # recording paths, then pass them to MATLAB's participant-state plotting
     # routine. This helper requires one numbered RAW Neon attempt and reads

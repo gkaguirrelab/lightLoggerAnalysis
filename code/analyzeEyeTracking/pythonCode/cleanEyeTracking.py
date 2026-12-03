@@ -1,143 +1,144 @@
 """Geoff's eye-cleaning pipeline, with MATLAB reference plots and folder UI."""
 
 import pathlib
+from functools import partial
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 import pandas as pd
+from pandas.api.typing import Rolling
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
+from matplotlib.axes import Axes
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import maximum_filter1d
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 
 
 def _fill_missing(values: np.ndarray, method: str, max_gap: int) -> np.ndarray:
-    """Fill eligible missing runs using sample-index interpolation.
+    """Fill short stretches of missing measurements using nearby known values.
 
-    Find consecutive missing samples, select gaps within the allowed size,
-    and fill those samples from the original observations. Physiology uses
-    a shape-preserving PCHIP curve; gaze uses the nearest observed sample.
-    Longer gaps stay missing, and the supplied array is not changed.
+    Pupil and eyelid measurements use a smooth curve through known values
+    ("pchip"); gaze uses the closest known value ("nearest"). Long gaps stay
+    missing. The input array is not changed.
 
     Args:
         values (np.ndarray):
-            One-dimensional signal containing NaNs for missing samples.
+            One-dimensional list of measurements; NaN means missing.
 
         method (str):
-            Interpolation method: "pchip" or "nearest".
+            How to fill gaps: a smooth curve ("pchip") or closest value ("nearest").
 
         max_gap (int):
-            Maximum gap measured in sample-index distance.
+            Largest gap to fill, measured in sample positions; see Notes.
 
     Returns:
-        A copy of the signal with eligible gaps filled.
+        A copy of the measurements with gaps within the size limit filled.
 
     Notes:
-        Interior gaps include the distance between bounding valid samples.
-        Edge gaps use the distance to the nearest valid sample. PCHIP
-        extrapolates at endpoints; nearest ties select the later sample.
+        For a gap between known values, the limit counts the distance between
+        those values: two missing samples between them count as a distance of
+        three. At the beginning or end, it counts the missing samples instead.
+        The curve can extend beyond the first or last known value. When two
+        known samples are equally close, "nearest" chooses the later one.
     """
-    filled_values: np.ndarray = values.copy()
-    missing_sample_mask: np.ndarray = np.isnan(values)
-    valid_sample_indices: np.ndarray = np.where(~missing_sample_mask)[0]
 
-    # Nearest filling needs one observed sample; a PCHIP curve needs two.
-    minimum_valid_samples: int = 2 if method == "pchip" else 1
-    if len(valid_sample_indices) < minimum_valid_samples:
+    filled_values: np.ndarray = values.copy()
+    known_indices: np.ndarray = np.where(~np.isnan(values))[0]
+
+
+    # A curve needs at least two points; nearest-value filling needs one.
+    if len(known_indices) == 0:
         return filled_values
 
-    # A gap starts where a missing sample follows an observed sample, and ends
-    # where a missing sample precedes an observed sample. Treat positions just
-    # outside the recording as observed so edge gaps are detected too.
-    previous_sample_missing: np.ndarray = np.concatenate(([False], missing_sample_mask[:-1]))
-    next_sample_missing: np.ndarray = np.concatenate((missing_sample_mask[1:], [False]))
-    gap_start_indices: np.ndarray = np.where(
-        missing_sample_mask & ~previous_sample_missing
-    )[0]
-    gap_end_indices: np.ndarray = np.where(
-        missing_sample_mask & ~next_sample_missing
-    )[0]
+    if method == "pchip" and len(known_indices) < 2:
+        return filled_values
 
-    # Decide which complete gaps are short enough to fill. For an interior
-    # gap, count the distance between its bounding observations: two missing
-    # samples have a gap distance of three. At an edge, use the missing count.
-    fill_sample_mask: np.ndarray = np.zeros(len(values), dtype=bool)
-    for gap_start, gap_end in zip(gap_start_indices, gap_end_indices):
-        gap_distance: int = int(gap_end - gap_start + 1)
-        has_observation_before: bool = gap_start > 0
-        has_observation_after: bool = gap_end < len(values) - 1
 
-        if has_observation_before and has_observation_after:
+    # Only build a curve if a gap actually needs filling. Reuse it for later
+    # gaps so newly filled values never affect another estimate.
+    interpolator: PchipInterpolator | None = None
+
+    gap_boundaries: np.ndarray = find_event_start_ends(np.isnan(values))
+    gap_start: np.integer
+    gap_end: np.integer
+    for gap_start, gap_end in gap_boundaries:
+
+        has_value_before: bool = gap_start > 0
+        has_value_after: bool = gap_end < len(values) - 1
+        gap_distance: int = gap_end - gap_start + 1
+
+        # An internal gap counts the distance between its known neighbors.
+        # For example, two missing samples between known values count as 3.
+        if has_value_before and has_value_after:
             gap_distance += 1
 
-        if gap_distance <= max_gap:
-            fill_sample_mask[gap_start : gap_end + 1] = True
+        if gap_distance > max_gap:
+            continue
 
-    fill_sample_indices: np.ndarray = np.where(fill_sample_mask)[0]
-    if len(fill_sample_indices) == 0:
-        return filled_values
+        if method == "pchip":
+            if interpolator is None:
+                interpolator = PchipInterpolator(
+                    known_indices, values[known_indices], extrapolate=True
+                )
 
-    if method == "pchip":
-        # Build one shape-preserving curve from the original observations.
-        # Evaluate it only inside eligible gaps. Edge gaps use extrapolation.
-        interpolator = PchipInterpolator(
-            valid_sample_indices, values[valid_sample_indices], extrapolate=True
-        )
-        filled_values[fill_sample_indices] = interpolator(fill_sample_indices)
-    else:
-        # Find the observed samples immediately before and after each missing
-        # sample. Clip to the first/last observation for gaps at either edge.
-        right_neighbor_positions: np.ndarray = np.searchsorted(
-            valid_sample_indices, fill_sample_indices
-        )
-        left_neighbor_positions: np.ndarray = np.clip(
-            right_neighbor_positions - 1, 0, len(valid_sample_indices) - 1
-        )
-        right_neighbor_positions = np.clip(
-            right_neighbor_positions, 0, len(valid_sample_indices) - 1
-        )
-        left_sample_indices: np.ndarray = valid_sample_indices[left_neighbor_positions]
-        right_sample_indices: np.ndarray = valid_sample_indices[right_neighbor_positions]
+            missing_indices: np.ndarray = np.arange(gap_start, gap_end + 1)
+            filled_values[missing_indices] = interpolator(missing_indices)
+            continue
 
-        # Use the closer observation. A tie uses the later sample, matching
-        # MATLAB nearest interpolation. New fills never become anchor samples.
-        distance_to_left: np.ndarray = np.abs(fill_sample_indices - left_sample_indices)
-        distance_to_right: np.ndarray = np.abs(right_sample_indices - fill_sample_indices)
-        use_left_sample: np.ndarray = distance_to_left < distance_to_right
-        nearest_sample_indices: np.ndarray = np.where(
-            use_left_sample, left_sample_indices, right_sample_indices
-        )
-        filled_values[fill_sample_indices] = values[nearest_sample_indices]
+        # At an edge, there is only one neighboring value to choose from.
+        if not has_value_before:
+            filled_values[gap_start : gap_end + 1] = values[gap_end + 1]
+        elif not has_value_after:
+            filled_values[gap_start : gap_end + 1] = values[gap_start - 1]
+        else:
+
+            # Inside the recording, choose the nearer of the two neighbors.
+            # MATLAB chooses the later sample when both distances are equal.
+            left_index: int = gap_start - 1
+            right_index: int = gap_end + 1
+            sample_index: int
+            for sample_index in range(gap_start, gap_end + 1):
+
+                distance_left: int = sample_index - left_index
+                distance_right: int = right_index - sample_index
+                if distance_left < distance_right:
+                    filled_values[sample_index] = values[left_index]
+                else:
+                    filled_values[sample_index] = values[right_index]
 
     return filled_values
 
 
 def _smooth_signals(values: np.ndarray, smoothing_samples: int) -> np.ndarray:
-    """Apply median smoothing to physiology and quadratic SG smoothing to gaze.
+    """Reduce small fluctuations by combining nearby measurements.
 
-    Build a neighborhood around each sample and ignore missing observations.
-    For pupil and aperture channels, take the neighborhood median. For gaze,
-    fit a local polynomial and estimate its value at the current sample.
-    Recalculate gaze endpoints with one-sided windows to match MATLAB.
-    Return a separate array, preserving the supplied measurements.
+    For pupil size and eyelid opening, use the middle value after sorting
+    nearby measurements (the median). For gaze, fit a small curved line
+    through nearby measurements and use its value at the current sample.
+    Return a new array without changing the input.
 
     Args:
         values (np.ndarray):
-            Floating-point (N, 5) array: pupil, left/right aperture, gaze x/y.
+            N rows of five measurements: pupil, left/right eyelid opening, gaze x/y.
 
         smoothing_samples (int):
-            Positive odd window size in samples.
+            Number of nearby samples to use; must be positive and odd.
 
     Returns:
-        Smoothed array with the same shape; all-missing windows remain NaN.
+        Smoothed measurements with the same shape; no known neighbors gives NaN.
 
     Notes:
-        Missing samples are omitted. Gaze fits reduce their polynomial degree
-        when fewer than three valid samples are available. Endpoint gaze fits
-        use one-sided windows, limited to the recording length.
+        Missing values do not contribute. The gaze curve is quadratic (a
+        parabola); with only two known values it becomes a straight line, and
+        with one it uses that value. At the beginning and end of the recording,
+        use the first or last available window to match MATLAB's behavior.
     """
+
+
+    # These names also describe the expected order of the input columns.
     signal_columns: tuple[str, ...] = (
         "pupil diameter [mm]",
         "eyelid aperture left [mm]",
@@ -145,115 +146,408 @@ def _smooth_signals(values: np.ndarray, smoothing_samples: int) -> np.ndarray:
         "gaze x [px]",
         "gaze y [px]",
     )
-    gaze_columns: slice = slice(
-        signal_columns.index("gaze x [px]"),
-        signal_columns.index("gaze y [px]") + 1,
-    )
     smoothed_signals: np.ndarray = np.full_like(values, np.nan)
-    half_window_size: int = smoothing_samples // 2
+    sample_count: int = len(values)
+    half_window: int = smoothing_samples // 2
 
-    # For a five-sample window, offsets are [-2, -1, 0, 1, 2]. Zero is the
-    # sample being estimated; the other positions are its nearby samples.
-    window_offsets: np.ndarray = np.arange(
-        -half_window_size, half_window_size + 1, dtype=float
-    )
+    column_index: int
+    column_name: str
+    for column_index, column_name in enumerate(signal_columns):
 
-    for column, column_name in enumerate(signal_columns):
-        channel_values: np.ndarray = values[:, column]
+        channel_values: np.ndarray = values[:, column_index]
+        is_gaze: bool = column_name in ("gaze x [px]", "gaze y [px]")
 
-        # Add missing values outside the recording, then take one centered
-        # window per sample. Each row contains that sample's neighborhood.
-        padded_channel_values: np.ndarray = np.pad(
-            channel_values, (half_window_size, half_window_size), constant_values=np.nan
-        )
-        sample_windows: np.ndarray = np.lib.stride_tricks.sliding_window_view(
-            padded_channel_values, smoothing_samples
-        )
-        valid_window_samples: np.ndarray = ~np.isnan(sample_windows)
-
-        if column not in range(gaze_columns.start, gaze_columns.stop):
-            # Pupil and aperture channels use the median of available nearby
-            # values. Skip all-missing windows so they stay NaN without warnings.
-            has_valid_window_sample: np.ndarray = np.any(valid_window_samples, axis=1)
-            smoothed_signals[has_valid_window_sample, column] = np.nanmedian(
-                sample_windows[has_valid_window_sample], axis=1
+        # Pupil and eyelid smoothing just takes the median of nearby samples.
+        if not is_gaze:
+            smoothed_signals[:, column_index] = sliding_window_statistic(
+                channel_values, smoothing_samples, "median"
             )
             continue
 
-        # Gaze uses a local quadratic fit (Savitzky-Golay smoothing). Windows
-        # with the same missing positions share the same fit weights, so group
-        # them to avoid solving an identical fitting problem for every sample.
-        valid_sample_patterns: np.ndarray
-        window_pattern_indices: np.ndarray
-        valid_sample_patterns, window_pattern_indices = np.unique(
-            valid_window_samples, axis=0, return_inverse=True
-        )
+        # For gaze, fit a small curve separately at each sample. Keeping this
+        # as a loop makes the window selection and missing values explicit.
+        sample_index: int
+        for sample_index in range(sample_count):
 
-        for pattern_index, valid_position_mask in enumerate(valid_sample_patterns):
-            valid_sample_count: int = int(np.sum(valid_position_mask))
-            if valid_sample_count == 0:
+            window_start: int = max(0, sample_index - half_window)
+            window_stop: int = min(sample_count, sample_index + half_window + 1)
+
+            # MATLAB uses a full window at either edge for gaze. Use the
+            # first or last window, or the entire recording if it is shorter.
+            window_size: int = min(smoothing_samples, sample_count)
+            if sample_index < half_window:
+                window_start = 0
+                window_stop = window_size
+            elif sample_index >= sample_count - half_window:
+                window_start = sample_count - window_size
+                window_stop = sample_count
+
+            window_values: np.ndarray = channel_values[window_start:window_stop]
+            known_samples: np.ndarray = ~np.isnan(window_values)
+            known_count: int = int(np.sum(known_samples))
+            if known_count == 0:
                 continue
 
-            # Three or more observations support a quadratic; two support a
-            # line, and one supports only a constant. Ignore missing samples.
-            polynomial_degree: int = min(2, valid_sample_count - 1)
-            valid_offsets: np.ndarray = window_offsets[valid_position_mask]
-            polynomial_terms: np.ndarray = np.vander(
-                valid_offsets, polynomial_degree + 1, increasing=True
-            )
+            # Measure sample positions from the point we are estimating.
+            # That point is zero, so the constant term of the fitted curve
+            # is the smoothed value we want.
+            sample_positions: np.ndarray = np.arange(window_start, window_stop)
+            relative_positions: np.ndarray = sample_positions - sample_index
+            known_positions: np.ndarray = relative_positions[known_samples]
+            known_values: np.ndarray = window_values[known_samples]
 
-            # Each row of polynomial_terms is [1, offset, offset**2] for a
-            # quadratic. The pseudoinverse gives least-squares fit weights.
-            # At offset zero only the constant coefficient contributes, so
-            # its weights (row zero) directly estimate the center value.
-            center_value_weights: np.ndarray = np.linalg.pinv(polynomial_terms)[0]
-            matching_window_indices: np.ndarray = np.where(
-                window_pattern_indices == pattern_index
-            )[0]
-            matching_window_values: np.ndarray = sample_windows[matching_window_indices]
-            observed_window_values: np.ndarray = matching_window_values[:, valid_position_mask]
-            smoothed_signals[matching_window_indices, column] = (
-                observed_window_values @ center_value_weights
-            )
-
-        # MATLAB uses a full window at each gaze endpoint instead of a window
-        # shortened by padding. Recalculate those samples using the first or
-        # last window of the recording, capped by the recording length.
-        sample_count: int = len(channel_values)
-        endpoint_window_size: int = min(smoothing_samples, sample_count)
-        sample_indices: np.ndarray = np.arange(sample_count)
-        endpoint_sample_mask: np.ndarray = (
-            (sample_indices < half_window_size)
-            | (sample_indices >= sample_count - half_window_size)
-        )
-        endpoint_sample_indices: np.ndarray = np.where(endpoint_sample_mask)[0]
-
-        for sample_index in endpoint_sample_indices:
-            if sample_index < half_window_size:
-                window_start: int = 0
-            else:
-                window_start = sample_count - endpoint_window_size
-
-            window_stop: int = window_start + endpoint_window_size
-            endpoint_values: np.ndarray = channel_values[window_start:window_stop]
-            valid_endpoint_mask: np.ndarray = ~np.isnan(endpoint_values)
-            valid_sample_count = int(np.sum(valid_endpoint_mask))
-            if valid_sample_count == 0:
+            # One known value can only give a constant. Two give a straight
+            # line, and three or more allow a quadratic curve (a parabola).
+            if known_count == 1:
+                smoothed_signals[sample_index, column_index] = known_values[0]
                 continue
 
-            # Express positions relative to this endpoint sample so evaluating
-            # at zero again gives its estimate, even with a one-sided window.
-            endpoint_offsets: np.ndarray = np.arange(window_start, window_stop) - sample_index
-            polynomial_degree = min(2, valid_sample_count - 1)
-            polynomial_terms = np.vander(
-                endpoint_offsets[valid_endpoint_mask], polynomial_degree + 1, increasing=True
+            curve_degree: int = min(2, known_count - 1)
+            curve_coefficients: np.ndarray = np.polynomial.polynomial.polyfit(
+                known_positions, known_values, curve_degree
             )
-            center_value_weights = np.linalg.pinv(polynomial_terms)[0]
-            smoothed_signals[sample_index, column] = (
-                center_value_weights @ endpoint_values[valid_endpoint_mask]
-            )
+            smoothed_signals[sample_index, column_index] = curve_coefficients[0]
 
     return smoothed_signals
+
+
+def find_event_start_ends(mask: np.ndarray) -> np.ndarray:
+    """Find the first and last sample of each uninterrupted event.
+
+    Args:
+        mask (np.ndarray):
+            One-dimensional array: True (or 1) marks an event, and False
+            (or 0) marks samples outside an event.
+
+    Returns:
+        Integer array with one row per event. Column 0 contains the start
+        index, and column 1 contains the inclusive end index. If there are
+        no events, the array has shape (0, 2).
+
+    Notes:
+        Compare each sample with the one before it. A change from False to
+        True starts an event. A change from True to False ends the event at
+        the previous sample. Events touching either recording edge are
+        included. Indices start at zero.
+    """
+
+    starts: list[int] = []
+    ends: list[int] = []
+
+
+    # A True sample starts an event if it is the first sample or the
+    # previous sample was False. Otherwise, the same event is continuing.
+    sample_index: int
+    is_event: np.bool_
+    for sample_index, is_event in enumerate(mask):
+
+        if is_event:
+            if sample_index == 0 or not mask[sample_index - 1]:
+                starts.append(sample_index)
+
+        # When False follows True, the previous sample was the event's end.
+        elif sample_index > 0 and mask[sample_index - 1]:
+            ends.append(sample_index - 1)
+
+
+    # If the last sample is True, its event ends at the recording boundary.
+    if len(mask) > 0 and mask[-1]:
+        ends.append(len(mask) - 1)
+
+
+    # Keep each start and end together in one row, including an empty (0, 2)
+    # array when the recording contains no events.
+    event_boundaries: np.ndarray = np.column_stack((starts, ends)).astype(int)
+    return event_boundaries
+
+
+def _bridge_short_gaps(mask: np.ndarray, max_gap_samples: int) -> np.ndarray:
+    """Combine nearby events by filling short stretches of False between them.
+
+    Each True value marks a sample belonging to an event. A short gap
+    between two events becomes True so they form one continuous event.
+
+    Args:
+        mask (np.ndarray): One-dimensional array: True marks an event, False marks other
+            samples.
+        max_gap_samples (int): Largest number of False samples between events to change
+            to True.
+
+    Returns:
+        A new mask with short gaps between events changed to True.
+
+    Notes:
+        False values before the first event or after the last event stay False.
+    """
+    bridged: np.ndarray = mask.copy()
+    gap_boundaries: np.ndarray = find_event_start_ends(~mask)
+    gap_start: np.integer
+    gap_end: np.integer
+    for gap_start, gap_end in gap_boundaries:
+
+        if gap_start > 0 and gap_end < len(mask) - 1:
+            if gap_end - gap_start + 1 <= max_gap_samples:
+                bridged[gap_start : gap_end + 1] = True
+
+    return bridged
+
+
+def _pad_events(
+    mask: np.ndarray, timestamps_ns: np.ndarray, pre_ns: int, post_ns: int,
+) -> np.ndarray:
+    """Include extra time before and after each marked event.
+
+    Find each event's start and end time, extend those times by the requested
+    amounts, and mark all samples within the extended interval as True.
+
+    Args:
+        mask (np.ndarray): One-dimensional array: True marks an event, False marks other
+            samples.
+        timestamps_ns (np.ndarray): Sample times in increasing order, in nanoseconds.
+        pre_ns (int): Extra time before each event, in nanoseconds; zero or more.
+        post_ns (int): Extra time after each event, in nanoseconds; zero or more.
+
+    Returns:
+        An array marking the extended events as True and other samples as False.
+
+    Notes:
+        Samples exactly on either time boundary are included. Extensions stop
+        at the recording edges, and overlapping events become one event.
+    """
+    padded: np.ndarray = np.zeros(len(mask), dtype=bool)
+    event_boundaries: np.ndarray = find_event_start_ends(mask)
+    event_start: np.integer
+    event_end: np.integer
+    for event_start, event_end in event_boundaries:
+
+        # Convert the event's first and last samples to extended time limits.
+        start_time: float = timestamps_ns[event_start] - pre_ns
+        end_time: float = timestamps_ns[event_end] + post_ns
+        within_event: np.ndarray = (timestamps_ns >= start_time) & (timestamps_ns <= end_time)
+        padded[within_event] = True
+
+    return padded
+
+
+def sliding_window_statistic(values: np.ndarray, window_samples: int, method: str) -> np.ndarray:
+    """Replace each sample with the average or median of nearby known values.
+
+    Slide a window along the signal. At each position, ignore missing values
+    and calculate either the average ("mean") or the middle value after
+    sorting ("median").
+
+    Args:
+        values (np.ndarray): One-dimensional signal, possibly containing NaNs.
+        window_samples (int): Positive window size in samples.
+        method (str): Calculation to use: average ("mean") or middle sorted value
+            ("median").
+
+    Returns:
+        One calculated value for each input sample.
+
+    Notes:
+        Match MATLAB's movmean/movmedian: for an even window size, include one
+        more sample before the current sample than after it. At recording edges,
+        use only available samples. min_periods=1 requires just one non-missing
+        value to calculate a result; a window with no known values gives NaN.
+    """
+    # One known value is enough to calculate a mean or median. This keeps
+    # short windows at recording edges and windows containing missing samples
+    # usable, matching MATLAB. A window with no known values stays NaN.
+    windows: Rolling = pd.Series(values).rolling(
+        window_samples, center=True, min_periods=1
+    )
+
+
+    # Name the two supported calculations directly rather than looking up
+    # a method by its string name.
+    if method == "mean":
+        return windows.mean().to_numpy()
+
+    if method == "median":
+        return windows.median().to_numpy()
+
+    raise ValueError("method must be 'mean' or 'median'.")
+
+
+def _round(value: float) -> int:
+    """Round a number to the nearest integer using MATLAB's halfway rule.
+
+    Args:
+        value (float): The number to round.
+
+    Returns:
+        The nearest integer, with exact halfway values rounded away from zero.
+
+    Notes:
+        Decimal's ROUND_HALF_UP rounds to the nearest integer, with exact
+        halfway values going away from zero: 2.5 becomes 3, matching MATLAB.
+        Python's built-in round and NumPy's round instead choose the nearest
+        even integer for halfway values, so 2.5 becomes 2 (while 3.5 becomes 4).
+        This keeps sample counts consistent with the MATLAB pipeline.
+
+        Converting the supplied float to Decimal preserves its existing
+        floating-point approximation. Any calculations, such as converting
+        seconds to samples, are done by the caller before rounding.
+    """
+
+    # Apply MATLAB's rounding rule to the supplied number.
+    decimal_value: Decimal = Decimal(value)
+    rounded_value: Decimal = decimal_value.to_integral_value(rounding=ROUND_HALF_UP)
+
+    return int(rounded_value)
+
+
+def _detect_transient_blinks(
+    values: np.ndarray,
+    blink_mask: np.ndarray,
+    time_s: np.ndarray,
+    sampling_frequency: float,
+    *,
+    baseline_win_s: float,
+    vel_smooth_s: float,
+    drop_thresh_mm: float,
+    min_transient_s: float,
+    max_transient_s: float,
+    vel_down_thresh_mms: float,
+    vel_up_thresh_mms: float,
+    vel_pad_s: float,
+    return_win_s: float,
+    return_tol_mm: float,
+    partial_blink: bool = False,
+    candidate_bridge_s: float = 0.0,
+) -> np.ndarray:
+    """Find possible missed blinks from brief drops in pupil size or eyelid opening.
+
+    Estimate the usual nearby value, then find samples that fall far enough
+    below it. Keep a possible blink only if its duration is allowed, the
+    measurement changes quickly enough, and it returns close to its usual
+    value soon afterward.
+
+    Args:
+        values (np.ndarray): One-dimensional pupil or eyelid signal in millimeters.
+        blink_mask (np.ndarray): Array with True at samples already marked as blinks.
+        time_s (np.ndarray): At least two sample times in increasing order, in seconds.
+        sampling_frequency (float): Number of samples per second; must be greater than
+            zero.
+        baseline_win_s (float): Time span in seconds used to estimate the usual nearby
+            value (median).
+        vel_smooth_s (float): Time span in seconds used to average values before
+            measuring their speed.
+        drop_thresh_mm (float): Minimum drop below the usual nearby value in
+            millimeters.
+        min_transient_s (float): Minimum possible blink duration in seconds.
+        max_transient_s (float): Maximum possible blink duration in seconds.
+        vel_down_thresh_mms (float): Threshold for how quickly the value decreases in
+            millimeters/second.
+        vel_up_thresh_mms (float): Threshold for how quickly the value increases in
+            millimeters/second.
+        vel_pad_s (float): Extra time around possible blinks to check for fast changes,
+            in seconds.
+        return_win_s (float): Time to wait after a possible blink for the value to
+            return, in seconds.
+        return_tol_mm (float): Allowed difference below the usual nearby value after the
+            drop in millimeters.
+        partial_blink (bool): Apply partial-eyelid-blink rules when True.
+        candidate_bridge_s (float): Maximum gap between possible blinks to join, in
+            seconds.
+
+    Returns:
+        Array with True at newly detected blink samples and False elsewhere.
+
+    Notes:
+        For pupil size, a fast decrease or increase is enough. For a partial
+        eyelid blink, require both a fast decrease and a fast increase. The eyelid
+        speed calculation includes samples already marked as blinks, matching
+        MATLAB. All input arrays must describe the same sample times.
+    """
+
+
+    # Estimate the usual nearby value without already-known blinks pulling
+    # that estimate downward.
+    without_blinks: np.ndarray = values.copy()
+    without_blinks[blink_mask] = np.nan
+    baseline: np.ndarray = sliding_window_statistic(
+        without_blinks, max(3, _round(float(baseline_win_s * sampling_frequency))), "median"
+    )
+
+
+    # The MATLAB eyelid calculation includes recorded blinks when measuring
+    # speed. The pupil calculation leaves them out.
+    if partial_blink:
+        velocity_values: np.ndarray = values
+    else:
+        velocity_values = without_blinks
+
+    smoothed_values: np.ndarray = sliding_window_statistic(
+        velocity_values, max(3, _round(float(vel_smooth_s * sampling_frequency))), "mean"
+    )
+
+
+    # Measure the change between the samples immediately before and after
+    # each point, divided by their time difference. This matches MATLAB even
+    # when samples are not evenly spaced. At an edge, use the only neighbor.
+    velocity: np.ndarray = np.empty(len(values))
+    velocity[1:-1] = (smoothed_values[2:] - smoothed_values[:-2]) / (time_s[2:] - time_s[:-2])
+    velocity[0] = (smoothed_values[1] - smoothed_values[0]) / (time_s[1] - time_s[0])
+    velocity[-1] = (smoothed_values[-1] - smoothed_values[-2]) / (time_s[-1] - time_s[-2])
+
+
+    # A possible new blink is a large enough drop outside existing blinks.
+    drop_below_baseline: np.ndarray = baseline - values
+    candidates: np.ndarray = (~blink_mask) & (drop_below_baseline > drop_thresh_mm)
+    if partial_blink:
+        candidates = _bridge_short_gaps(
+            candidates, _round(float(candidate_bridge_s * sampling_frequency))
+        ) & ~blink_mask
+
+    inferred_blinks: np.ndarray = np.zeros(len(values), dtype=bool)
+    candidate_boundaries: np.ndarray = find_event_start_ends(candidates)
+    velocity_padding: int = _round(float(vel_pad_s * sampling_frequency))
+    return_window: int = _round(float(return_win_s * sampling_frequency))
+
+    start_index: np.integer
+    end_index: np.integer
+    for start_index, end_index in candidate_boundaries:
+
+        duration_s: float = time_s[end_index] - time_s[start_index]
+        if partial_blink:
+
+            # MATLAB counts the last sample's duration for eyelid events.
+            duration_s += 1 / sampling_frequency
+
+        if duration_s < min_transient_s or duration_s > max_transient_s:
+            continue
+
+        window_start: int = max(0, start_index - velocity_padding)
+        window_stop: int = min(len(values), end_index + velocity_padding + 1)
+        window_velocity: np.ndarray = velocity[window_start:window_stop]
+        rapid_closing: bool = bool(np.any(window_velocity < vel_down_thresh_mms))
+        rapid_opening: bool = bool(np.any(window_velocity > vel_up_thresh_mms))
+
+        # A partial eyelid blink must both close and reopen quickly.
+        # For a pupil drop, a quick change in either direction is sufficient.
+        if partial_blink:
+            rapid_motion: bool = rapid_closing and rapid_opening
+        else:
+            rapid_motion = rapid_closing or rapid_opening
+
+        # Use the same measurements for the return check as for speed.
+        recovery_values: np.ndarray = velocity_values
+
+        # Look ahead for the measurement to return close to its usual value.
+        recovery_stop: int = min(len(values), end_index + return_window + 1)
+        recovery_window: np.ndarray = recovery_values[end_index:recovery_stop]
+        valid_recovery: np.ndarray = recovery_window[~np.isnan(recovery_window)]
+        local_baseline: float = float(np.nanmedian(baseline[start_index : end_index + 1]))
+        if not rapid_motion or len(valid_recovery) == 0:
+            continue
+
+        recovered_enough: bool = local_baseline - np.max(valid_recovery) < return_tol_mm
+        if recovered_enough:
+            inferred_blinks[start_index : end_index + 1] = True
+
+    return inferred_blinks
 
 
 def clean_eye_data(
@@ -264,26 +558,49 @@ def clean_eye_data(
     pupil_change_threshold: float = 0.25,
     aperture_change_threshold: float = 0.3,
     *,
-    blink_pre_ns: int = 100_000_000,
-    blink_post_ns: int = 150_000_000,
+    blink_pre_ns: int = 110_000_000,
+    blink_post_ns: int = 160_000_000,
     gaze_x_upper_bound: int = 640,
     gaze_y_upper_bound: int = 480,
     gaze_spike_threshold: float = 40.0,
     dilation_samples: int = 5,
-    general_max_gap: int = 25,
-    blink_max_gap: int = 200,
+    general_max_gap: int | None = None,
+    blink_max_gap: int | None = None,
+    max_general_gap_s: float = 0.5,
+    max_blink_gap_s: float = 5.0,
+    min_inter_blink_s: float = 0.4,
+    baseline_win_s: float = 3.0,
+    vel_smooth_s: float = 0.015,
+    drop_thresh_mm: float = 0.5,
+    max_transient_s: float = 1.5,
+    vel_down_thresh_mms: float = -12.0,
+    vel_up_thresh_mms: float = 12.0,
+    vel_pad_s: float = 0.05,
+    return_win_s: float = 0.15,
+    return_tol_mm: float = 0.25,
+    aperture_blink_thresh_mm: float = 2.0,
+    min_aperture_blink_dur_s: float = 0.04,
+    ap_baseline_win_s: float = 2.0,
+    ap_vel_smooth_s: float = 0.015,
+    ap_drop_thresh_mm: float = 1.5,
+    ap_cand_bridge_s: float = 0.025,
+    ap_min_transient_s: float = 0.015,
+    ap_max_transient_s: float = 0.35,
+    ap_vel_down_thresh_mms: float = -35.0,
+    ap_vel_up_thresh_mms: float = 25.0,
+    ap_vel_pad_s: float = 0.08,
+    ap_return_win_s: float = 0.2,
+    ap_return_tol_mm: float = 0.75,
     smoothing_samples: int = 3,
     plot_output_path: str | pathlib.Path | None = None,
 ) -> tuple[np.ndarray, dict[str, object]]:
-    """Clean raw Neon eye measurements and mapped gaze into aligned signals.
+    """Clean eye and gaze measurements and put them on the same timeline.
 
-    Align eye measurements with the overlapping gaze timeline, then identify
-    unreliable samples using physiological limits, gaze bounds, blinks, and
-    abrupt changes. Mask those samples, fill gaps within the configured limits,
-    and smooth the resulting signals. Combine the cleaned eye channels into
-    pupil diameter, mean eyelid aperture, and aperture difference, and return
-    them alongside gaze, elapsed time, and the cleaning settings. Optionally
-    plot a raw-versus-cleaned comparison.
+    Estimate eye measurements at each gaze sample time where the recordings
+    overlap. Mark unreliable values as missing using size limits, camera
+    bounds, blinks, and sudden changes. Fill short gaps and smooth nearby
+    values. Return pupil size, eyelid opening, gaze position, elapsed time,
+    and the settings used. Also create a plot comparing raw and cleaned data.
 
     Args:
         raw_neon_path (str | pathlib.Path):
@@ -297,50 +614,128 @@ def clean_eye_data(
             False still creates the figure in memory for a browser or caller.
 
         pupil_diameter_thresholds (tuple[float, float]):
-            Inclusive pupil diameter bounds in millimeters.
+            Smallest and largest accepted pupil diameters, in millimeters.
 
         pupil_change_threshold (float):
             Maximum pupil change per sample in millimeters.
 
         aperture_change_threshold (float):
-            Maximum mean aperture change per sample in millimeters.
+            Largest allowed change in average eyelid opening between samples, in
+            millimeters.
 
         blink_pre_ns (int):
-            Blink padding before each event, in nanoseconds.
+            Extra time to exclude before each blink, in nanoseconds.
 
         blink_post_ns (int):
-            Blink padding after each event, in nanoseconds.
+            Extra time to exclude after each blink, in nanoseconds.
 
         gaze_x_upper_bound (int):
-            Inclusive upper bound for the horizontal gaze coordinate (x), in pixels.
+            Largest accepted horizontal gaze position (x), in pixels.
 
         gaze_y_upper_bound (int):
-            Inclusive upper bound for the vertical gaze coordinate (y), in pixels.
+            Largest accepted vertical gaze position (y), in pixels.
 
         gaze_spike_threshold (float):
-            Maximum Euclidean gaze change per sample, in pixels.
+            Unused; accepted for older code. Gaze samples during blinks are removed.
 
         dilation_samples (int):
-            Positive mask dilation window size, in samples.
+            Number of samples in the window that marks neighbors of sudden changes.
 
-        general_max_gap (int):
-            Maximum general fill gap, in sample-index distance.
+        general_max_gap (int | None):
+            Optional gap limit in sample positions. None uses max_general_gap_s.
 
-        blink_max_gap (int):
-            Maximum blink fill gap, in sample-index distance.
+        blink_max_gap (int | None):
+            Optional blink gap limit in sample positions. None uses max_blink_gap_s.
+
+        max_general_gap_s (float):
+            Longest gap from lost tracking to fill, in seconds.
+
+        max_blink_gap_s (float):
+            Longest gap caused by a blink to fill, in seconds.
+
+        min_inter_blink_s (float):
+            Largest gap in seconds to join between blinks after adding extra time.
+
+        baseline_win_s (float):
+            Time span in seconds used to estimate the usual nearby value (median).
+
+        vel_smooth_s (float):
+            Time span in seconds used to average values before measuring their speed.
+
+        drop_thresh_mm (float):
+            Minimum pupil drop below the usual nearby value in millimeters.
+
+        max_transient_s (float):
+            Maximum brief pupil drop duration in seconds.
+
+        vel_down_thresh_mms (float):
+            Threshold for how quickly pupil size decreases in millimeters/second.
+
+        vel_up_thresh_mms (float):
+            Threshold for how quickly pupil size increases in millimeters/second.
+
+        vel_pad_s (float):
+            Extra time around a pupil drop to check for fast changes in seconds.
+
+        return_win_s (float):
+            Time to wait for pupil size to return after a drop in seconds.
+
+        return_tol_mm (float):
+            Allowed difference below the usual pupil size after the drop in millimeters.
+
+        aperture_blink_thresh_mm (float):
+            Eyelid opening below which the eye is considered closed, in millimeters.
+
+        min_aperture_blink_dur_s (float):
+            Minimum sustained eyelid closure duration in seconds.
+
+        ap_baseline_win_s (float):
+            Time span in seconds used to estimate the usual nearby value (median).
+
+        ap_vel_smooth_s (float):
+            Time span in seconds used to average values before measuring their speed.
+
+        ap_drop_thresh_mm (float):
+            Minimum drop in eyelid opening below the usual nearby value in millimeters.
+
+        ap_cand_bridge_s (float):
+            Maximum gap between possible partial blinks to join, in seconds.
+
+        ap_min_transient_s (float):
+            Minimum partial-blink duration in seconds.
+
+        ap_max_transient_s (float):
+            Maximum partial-blink duration in seconds.
+
+        ap_vel_down_thresh_mms (float):
+            Threshold for how quickly the eyelid closes in millimeters/second.
+
+        ap_vel_up_thresh_mms (float):
+            Threshold for how quickly the eyelid opens in millimeters/second.
+
+        ap_vel_pad_s (float):
+            Extra time around an eyelid drop to check for fast changes in seconds.
+
+        ap_return_win_s (float):
+            Time to wait for eyelid opening to return after a drop in seconds.
+
+        ap_return_tol_mm (float):
+            Allowed difference below the usual eyelid opening after the drop in
+            millimeters.
 
         smoothing_samples (int):
-            Positive odd median and quadratic SG window size.
+            Number of nearby samples used for smoothing; must be positive and odd.
 
         plot_output_path (str | pathlib.Path | None):
             Save the comparison PDF here when provided. None does not save a
             plot. Saving is independent of verbose.
 
     Returns:
-        A tuple of the (N, 6) cleaned array and a dictionary of the effective
-        cleaning parameters. Array columns are elapsed seconds, pupil diameter,
-        mean eyelid aperture, left-minus-right eyelid aperture, gaze x, and gaze y.
-        Physiology remains in millimeters and gaze in pixels; missing values
+        A tuple of the (N, 6) cleaned array and a dictionary of the
+        settings used. Array columns are elapsed seconds, pupil diameter,
+        average eyelid opening, left-minus-right eyelid opening, gaze x, and gaze y.
+        Pupil size and eyelid opening remain in millimeters and gaze in pixels; missing
+        values
         remain NaN. Time zero is the first retained gaze sample.
 
     Raises:
@@ -348,32 +743,41 @@ def clean_eye_data(
             unsorted timelines, no overlapping samples, or reversed blink events.
 
     Notes:
-        Defaults reproduce processEyeData.m without downsampling. Eye states are
-        interpolated onto the overlapping gaze timeline. Physiology uses blink
-        and spike masking, endpoint carry, PCHIP fills, and median smoothing.
-        Gaze uses bounds filtering, blink-AND-spike masking, nearest fills, and
-        quadratic Savitzky–Golay smoothing. Apertures stay separate until the
-        final mean and difference. Interior fill gaps include their bounding
-        valid-sample distance; edge gaps use the endpoint-to-valid distance.
-        Plotting does not change the returned data or metadata. The comparison
-        is created even with verbose=False; callers can access it with plt.gcf()
-        and should close it after use when processing recordings in a loop.
+        Defaults follow processEyeData.m and keep every gaze sample in the
+        overlapping time range. Pupil and eyelid gaps use a smooth curve through
+        known values; gaze gaps use the nearest known value. Pupil and eyelid
+        smoothing uses nearby median values; gaze smoothing fits a small curved
+        line through nearby values. Left and right eyelid openings are cleaned
+        separately before calculating their average and difference.
+
+        Gap limits count the distance between the known values on either side:
+        two missing samples between known values count as a distance of three.
+        At recording edges, the limit counts the missing samples instead.
+
+        The plot does not change the returned data or settings. It is created
+        even when verbose=False. Use plt.gcf() to access it, and close it after
+        use when processing many recordings to avoid keeping unused figures.
     """
 
+
     # Dilation and smoothing windows count whole samples and must contain at
-    # least one sample for maximum_filter1d and sliding_window_view to work.
+    # least one sample for expanding marked regions and smoothing values.
+    name: str
+    value: float | int | np.integer | None
     for name, value in (
         ("dilation_samples", dilation_samples),
         ("smoothing_samples", smoothing_samples),
     ):
+
         if not isinstance(value, (int, np.integer)) or value < 1:
             raise ValueError(f"{name} must be a positive integer.")
 
+
     # An odd width puts the estimated sample at the center with equal numbers
-    # of neighbors on either side. It also keeps the SG offsets (-half to
-    # +half, inclusive) the same length as each smoothing window.
+    # of neighbors on either side.
     if smoothing_samples % 2 == 0:
         raise ValueError("smoothing_samples must be odd.")
+
 
     # Padding uses whole nanoseconds; fill limits use whole sample-index
     # distances. Negative padding would shrink or reverse blink intervals,
@@ -385,11 +789,56 @@ def clean_eye_data(
         ("general_max_gap", general_max_gap),
         ("blink_max_gap", blink_max_gap),
     ):
+
+        if value is None and name in ("general_max_gap", "blink_max_gap"):
+            continue
+
         if not isinstance(value, (int, np.integer)) or value < 0:
             raise ValueError(f"{name} must be a nonnegative integer.")
 
+
+    # Validate detector settings before loading or processing data.
+    for name, value in (
+        ("max_general_gap_s", max_general_gap_s),
+        ("max_blink_gap_s", max_blink_gap_s),
+        ("min_inter_blink_s", min_inter_blink_s),
+        ("baseline_win_s", baseline_win_s),
+        ("vel_smooth_s", vel_smooth_s),
+        ("drop_thresh_mm", drop_thresh_mm),
+        ("max_transient_s", max_transient_s),
+        ("vel_down_thresh_mms", vel_down_thresh_mms),
+        ("vel_up_thresh_mms", vel_up_thresh_mms),
+        ("vel_pad_s", vel_pad_s),
+        ("return_win_s", return_win_s),
+        ("return_tol_mm", return_tol_mm),
+        ("aperture_blink_thresh_mm", aperture_blink_thresh_mm),
+        ("min_aperture_blink_dur_s", min_aperture_blink_dur_s),
+        ("ap_baseline_win_s", ap_baseline_win_s),
+        ("ap_vel_smooth_s", ap_vel_smooth_s),
+        ("ap_drop_thresh_mm", ap_drop_thresh_mm),
+        ("ap_cand_bridge_s", ap_cand_bridge_s),
+        ("ap_min_transient_s", ap_min_transient_s),
+        ("ap_max_transient_s", ap_max_transient_s),
+        ("ap_vel_down_thresh_mms", ap_vel_down_thresh_mms),
+        ("ap_vel_up_thresh_mms", ap_vel_up_thresh_mms),
+        ("ap_vel_pad_s", ap_vel_pad_s),
+        ("ap_return_win_s", ap_return_win_s),
+        ("ap_return_tol_mm", ap_return_tol_mm),
+    ):
+
+        # Decreasing measurements have negative speeds; other settings must
+        # be zero or positive. All settings must be actual finite numbers.
+        allows_negative: bool = name in ("vel_down_thresh_mms", "ap_vel_down_thresh_mms")
+        if not np.isfinite(value):
+            raise ValueError(f"{name} must be finite and use a valid sign.")
+
+        if value < 0 and not allows_negative:
+            raise ValueError(f"{name} must be finite and use a valid sign.")
+
+
     # Read columns in a fixed order before converting to floating-point arrays.
-    # Float timestamps match MATLAB's default numeric representation.
+    # These timestamps are large numbers. The round_trip option keeps their
+    # precision when reading the CSV so they match the timestamps in MATLAB.
     eye_columns: tuple[str, ...] = (
         "timestamp [ns]",
         "pupil diameter left [mm]",
@@ -397,38 +846,52 @@ def clean_eye_data(
         "eyelid aperture left [mm]",
         "eyelid aperture right [mm]",
     )
-    
-    eye_data: np.ndarray = pd.read_csv(
+
+    eye_dataframe: pd.DataFrame = pd.read_csv(
         pathlib.Path(raw_neon_path) / "3d_eye_states.csv",
-        usecols=list(eye_columns),
-    ).loc[:, list(eye_columns)].to_numpy(dtype=float)
-    
+        usecols=list(eye_columns), float_precision="round_trip",
+    )
+
+
+    # Keep the requested column order before converting the table to numbers.
+    eye_data: np.ndarray = eye_dataframe[list(eye_columns)].to_numpy(dtype=float)
+
 
     # Read gaze already mapped into the world-camera pixel coordinates.
     gaze_columns: tuple[str, ...] = (
         "timestamp [ns]", "gaze x [px]", "gaze y [px]",
     )
-    
-    gaze_data: np.ndarray = pd.read_csv(
-        pathlib.Path(processing_neon_path) / "alternative_camera_gaze.csv",
-        usecols=list(gaze_columns),
-    ).loc[:, list(gaze_columns)].to_numpy(dtype=float)
-    
 
-    # Read blink intervals used to construct the temporal exclusion mask.
+    gaze_dataframe: pd.DataFrame = pd.read_csv(
+        pathlib.Path(processing_neon_path) / "alternative_camera_gaze.csv",
+        usecols=list(gaze_columns), float_precision="round_trip",
+    )
+
+
+    # Keep the requested column order before converting the table to numbers.
+    gaze_data: np.ndarray = gaze_dataframe[list(gaze_columns)].to_numpy(dtype=float)
+
+
+    # Read the start and end times of the recorded blinks.
     blink_columns: tuple[str, ...] = (
         "start timestamp [ns]", "end timestamp [ns]",
     )
-    
-    blink_data: np.ndarray = pd.read_csv(
+
+    blink_dataframe: pd.DataFrame = pd.read_csv(
         pathlib.Path(raw_neon_path) / "blinks.csv",
-        usecols=list(blink_columns),
-    ).loc[:, list(blink_columns)].to_numpy(dtype=float)
+        usecols=list(blink_columns), float_precision="round_trip",
+    )
+
+
+    # Keep the requested column order before converting the table to numbers.
+    blink_data: np.ndarray = blink_dataframe[list(blink_columns)].to_numpy(dtype=float)
+
 
     # Extract a working copy of the mapped gaze coordinates for bounds filtering.
     bounded_gaze: np.ndarray = gaze_data[:, 1:].copy()
 
-    # First, let's immediately set any weird gaze position to NaN. 
+
+    # First, let's immediately set any weird gaze position to NaN.
     invalid_gaze_pos_mask: np.ndarray = (
         (bounded_gaze[:, 0] < 0)
         | (bounded_gaze[:, 0] > gaze_x_upper_bound)
@@ -437,42 +900,65 @@ def clean_eye_data(
     )
     bounded_gaze[invalid_gaze_pos_mask] = np.nan
 
+
     # Extract the sensor timelines after filtering gaze positions.
     eye_timestamps_ns: np.ndarray = eye_data[:, 0]
     gaze_timestamps_ns: np.ndarray = gaze_data[:, 0]
     raw_eye_measurements: np.ndarray = eye_data[:, 1:]
 
-    # Keep gaze samples only where both sensor timelines have coverage.
-    # We find that by finding timestamps between whatever sensor started later
-    # as well as whatever sensor ended first
-    valid_gaze_timestamp_mask: np.ndarray = (
-        gaze_timestamps_ns >= max(gaze_timestamps_ns[0], eye_timestamps_ns[0])
-    ) & (gaze_timestamps_ns <= min(gaze_timestamps_ns[-1], eye_timestamps_ns[-1]))
 
-    # We will use this period of overlapping gaze and eye states as the timestamps
+    # Start where the later recording begins, and stop where the earlier
+    # recording ends. Both sensors have data during this shared period.
+    overlap_start_ns: float = max(gaze_timestamps_ns[0], eye_timestamps_ns[0])
+    overlap_end_ns: float = min(gaze_timestamps_ns[-1], eye_timestamps_ns[-1])
+    valid_gaze_timestamp_mask: np.ndarray = (
+        (gaze_timestamps_ns >= overlap_start_ns)
+        & (gaze_timestamps_ns <= overlap_end_ns)
+    )
+
+
+    # Keep only gaze samples in that shared period.
     valid_gaze_timestamps_ns: np.ndarray = gaze_timestamps_ns[valid_gaze_timestamp_mask]
     if not len(valid_gaze_timestamps_ns):
         raise ValueError("Eye and gaze timelines have no overlapping gaze samples.")
 
+
     # Express time in seconds relative to the first retained gaze sample.
     relative_timestamps_s: np.ndarray = (valid_gaze_timestamps_ns - valid_gaze_timestamps_ns[0]) / 1e9
+    if len(relative_timestamps_s) < 2 or np.any(np.diff(relative_timestamps_s) <= 0):
+        raise ValueError("At least two strictly increasing gaze timestamps are required.")
 
-    # Allocate one row per retained gaze timestamp and one column per eye
-    # measurement. Exclude the timestamp column from the measurement names.
+
+    # Estimate samples per second from the usual time between gaze samples.
+    # Use this to convert the gap limits from seconds to sample counts.
+    time_between_samples: np.ndarray = np.diff(relative_timestamps_s)
+    sampling_frequency: float = 1 / float(np.median(time_between_samples))
+    if general_max_gap is None:
+        general_max_gap = _round(float(max_general_gap_s * sampling_frequency))
+
+    if blink_max_gap is None:
+        blink_max_gap = _round(float(max_blink_gap_s * sampling_frequency))
+
+
+    # Allocate one row per gaze sample and one column per eye measurement.
     eye_channel_names: tuple[str, ...] = eye_columns[1:]
-    interpolated_eye_measurements: np.ndarray = np.empty((len(valid_gaze_timestamps_ns), len(eye_channel_names)), dtype=float)
+    interpolated_eye_measurements: np.ndarray = np.empty(
+        (len(valid_gaze_timestamps_ns), len(eye_channel_names)), dtype=float
+    )
 
-    # Let's iterate now over the eye states and ensure they are interpolated along the gaze 
-    # timestamps
-    for idx, column_name in enumerate(eye_channel_names):
-        # raw_eye_measurements has the same channel order as eye_channel_names, so idx
-        # selects the measurements for column_name (e.g. left pupil diameter).
-        channel_values: np.ndarray = raw_eye_measurements[:, idx]
 
-        # Eye and gaze samples may occur at different times. For each target
-        # gaze time t, if there is a matching eye timesstamp, 
-        # just use that, otherwise, interpolation based on the surrounding eye times t0 and t1 
-        interpolated_eye_measurements[:, idx] = np.interp(valid_gaze_timestamps_ns, eye_timestamps_ns, channel_values)
+    # Estimate each eye measurement at the gaze sample times. If the times
+    # match, keep the measured value. Otherwise, use a straight line between
+    # the two surrounding eye measurements to estimate the value in between.
+    column_index: int
+    column_name: str
+    for column_index, column_name in enumerate(eye_channel_names):
+
+        channel_values: np.ndarray = raw_eye_measurements[:, column_index]
+        interpolated_eye_measurements[:, column_index] = np.interp(
+            valid_gaze_timestamps_ns, eye_timestamps_ns, channel_values
+        )
+
 
     # Look up the adjacent pupil channels by name. A slice keeps this as a
     # view, so bounds filtering also updates the interpolated measurements.
@@ -482,50 +968,64 @@ def clean_eye_data(
     )
     pupils: np.ndarray = interpolated_eye_measurements[:, pupil_columns]
 
-    # Remove pupil values outside the configured physiological range.
-    invalid_pupil_diamater_mask: np.ndarray = (pupils < pupil_diameter_thresholds[0]) | (pupils > pupil_diameter_thresholds[1])
-    pupils[invalid_pupil_diamater_mask] = np.nan
+
+    # Remove pupil sizes outside the smallest and largest accepted values.
+    minimum_pupil_diameter: float
+    maximum_pupil_diameter: float
+    minimum_pupil_diameter, maximum_pupil_diameter = pupil_diameter_thresholds
+    invalid_pupil_diameter_mask: np.ndarray = (
+        (pupils < minimum_pupil_diameter) | (pupils > maximum_pupil_diameter)
+    )
+    pupils[invalid_pupil_diameter_mask] = np.nan
+
 
     # Keep filtered gaze aligned with the retained output timestamps.
     bounded_gaze = bounded_gaze[valid_gaze_timestamp_mask]
 
+
     # Extract the start of each unpadded blink event.
     blink_start_timestamps_ns: np.ndarray = blink_data[:, 0]
+
 
     # Extract the corresponding end of each blink event.
     blink_end_timestamps_ns: np.ndarray = blink_data[:, 1]
     if np.any(blink_end_timestamps_ns < blink_start_timestamps_ns):
         raise ValueError("Blink end timestamps must not precede their starts.")
 
+
     # Extend each blink interval to include the configured time before and
     # after the event. All interval boundaries remain in nanoseconds.
     padded_blink_starts_ns: np.ndarray = blink_start_timestamps_ns - blink_pre_ns
     padded_blink_ends_ns: np.ndarray = blink_end_timestamps_ns + blink_post_ns
 
+
     # Allocate an array that will represent a mask of gaze measurements that are during blinks
     padded_blinks: np.ndarray = np.zeros(len(valid_gaze_timestamps_ns), dtype=bool)
 
-    # Iterate over each blink 
+
+    # Mark gaze samples inside each extended blink interval.
+    start_ns: np.floating
+    end_ns: np.floating
     for start_ns, end_ns in zip(padded_blink_starts_ns, padded_blink_ends_ns):
 
-        # Find the gaze_timestamps idxs that are 
-        # within this blink timestamp. Update the padded blink mask 
-        # with this infrmation
         padded_blinks |= (
             (valid_gaze_timestamps_ns >= start_ns)
             & (valid_gaze_timestamps_ns <= end_ns)
         )
 
+
     # Leave the combined diameter as NaN when both eyes are missing.
     combined_pupil: np.ndarray = np.full(len(pupils), np.nan)
     has_valid_pupil: np.ndarray = np.any(~np.isnan(pupils), axis=1)
+
 
     # Average left and right diameters, ignoring a missing eye. If only one
     # eye is available, use its diameter. Skip rows with both eyes missing
     # to avoid an empty-mean warning.
     combined_pupil[has_valid_pupil] = np.nanmean(pupils[has_valid_pupil], axis=1)
 
-    # Average apertures temporarily to detect abrupt physiological changes.
+
+    # Average the two eyelid openings to look for sudden changes.
     aperture_columns: slice = slice(
         eye_channel_names.index("eyelid aperture left [mm]"),
         eye_channel_names.index("eyelid aperture right [mm]") + 1,
@@ -534,12 +1034,55 @@ def clean_eye_data(
     combined_aperture: np.ndarray = np.full(len(apertures), np.nan)
     has_valid_aperture: np.ndarray = np.any(~np.isnan(apertures), axis=1)
 
+
     # Average left and right apertures, using the available eye if one is
     # missing. Leave rows with both eyes missing as NaN and skip their mean
     # calculation to avoid an empty-mean warning.
     combined_aperture[has_valid_aperture] = np.nanmean(
         apertures[has_valid_aperture], axis=1
     )
+
+
+    # Infer missed blinks in the same sequence as MATLAB. Each stage excludes
+    # the already-padded events before looking for additional candidates.
+    pupil_blinks: np.ndarray = _detect_transient_blinks(
+        combined_pupil, padded_blinks, relative_timestamps_s, sampling_frequency,
+        baseline_win_s=baseline_win_s, vel_smooth_s=vel_smooth_s,
+        drop_thresh_mm=drop_thresh_mm, min_transient_s=0.0,
+        max_transient_s=max_transient_s, vel_down_thresh_mms=vel_down_thresh_mms,
+        vel_up_thresh_mms=vel_up_thresh_mms, vel_pad_s=vel_pad_s,
+        return_win_s=return_win_s, return_tol_mm=return_tol_mm,
+    )
+    padded_blinks |= _pad_events(pupil_blinks, valid_gaze_timestamps_ns, blink_pre_ns, blink_post_ns)
+
+    closed_lid_blinks: np.ndarray = np.zeros(len(padded_blinks), dtype=bool)
+    closure_boundaries: np.ndarray = find_event_start_ends(
+        (~padded_blinks) & (combined_aperture < aperture_blink_thresh_mm)
+    )
+    start_index: np.integer
+    end_index: np.integer
+    for start_index, end_index in closure_boundaries:
+
+        duration_s: float = relative_timestamps_s[end_index] - relative_timestamps_s[start_index] + 1 / sampling_frequency
+        if duration_s >= min_aperture_blink_dur_s:
+            closed_lid_blinks[start_index : end_index + 1] = True
+
+    padded_blinks |= _pad_events(closed_lid_blinks, valid_gaze_timestamps_ns, blink_pre_ns, blink_post_ns)
+
+    partial_blinks: np.ndarray = _detect_transient_blinks(
+        combined_aperture, padded_blinks, relative_timestamps_s, sampling_frequency,
+        baseline_win_s=ap_baseline_win_s, vel_smooth_s=ap_vel_smooth_s,
+        drop_thresh_mm=ap_drop_thresh_mm, min_transient_s=ap_min_transient_s,
+        max_transient_s=ap_max_transient_s, vel_down_thresh_mms=ap_vel_down_thresh_mms,
+        vel_up_thresh_mms=ap_vel_up_thresh_mms, vel_pad_s=ap_vel_pad_s,
+        return_win_s=ap_return_win_s, return_tol_mm=ap_return_tol_mm,
+        partial_blink=True, candidate_bridge_s=ap_cand_bridge_s,
+    )
+    padded_blinks |= _pad_events(partial_blinks, valid_gaze_timestamps_ns, blink_pre_ns, blink_post_ns)
+    merged_blinks: np.ndarray = _bridge_short_gaps(
+        padded_blinks, _round(float(min_inter_blink_s * sampling_frequency))
+    )
+
 
     # The working columns retain each aperture separately through smoothing.
     signal_columns: tuple[str, ...] = (
@@ -550,6 +1093,7 @@ def clean_eye_data(
         "gaze y [px]",
     )
     signals: np.ndarray = np.column_stack((combined_pupil, apertures, bounded_gaze))
+
 
     # The combined signals have a different column order from the eye CSV.
     # Resolve their indices from their own names for masking and summaries.
@@ -563,8 +1107,11 @@ def clean_eye_data(
         signal_columns.index("gaze y [px]") + 1,
     )
 
-    # Preserve the pre-mask signals only when a comparison plot is requested.
+
+    # Keep a copy of the measurements before removing blink and spike samples
+    # so the final plot can show what changed.
     before_masking: np.ndarray = signals.copy()
+
 
     # Measure each sample's absolute change from the previous sample.
     # The first sample has no predecessor, so its change is set to zero.
@@ -574,69 +1121,41 @@ def clean_eye_data(
     absolute_aperture_changes: np.ndarray = np.zeros_like(combined_aperture)
     absolute_aperture_changes[1:] = np.abs(np.diff(combined_aperture))
 
-    # Flag a physiological spike when either measurement exceeds its limit.
+
+    # Mark a sudden change when pupil size or eyelid opening changes too much.
     pupil_spike: np.ndarray = absolute_pupil_changes > pupil_change_threshold
     aperture_spike: np.ndarray = absolute_aperture_changes > aperture_change_threshold
     physio_spike: np.ndarray = pupil_spike | aperture_spike
 
-    # Measure absolute horizontal and vertical gaze changes separately, again
-    # leaving the first sample's changes at zero.
-    absolute_gaze_changes: np.ndarray = np.zeros_like(bounded_gaze)
-    absolute_gaze_changes[1:] = np.abs(np.diff(bounded_gaze, axis=0))
 
-    # Combine the horizontal and vertical changes into the straight-line
-    # distance moved since the previous sample: sqrt(dx**2 + dy**2).
-    # Summing across axis=1 combines x and y for each sample, giving one
-    # displacement in pixels. Flag a spike only when this distance exceeds
-    # gaze_spike_threshold; this measures movement per sample, not velocity.
-    gaze_spikes: np.ndarray = (
-        np.sqrt(np.sum(absolute_gaze_changes**2, axis=1)) > gaze_spike_threshold
-    )
-
-    # For each Boolean mask below, maximum_filter1d examines a moving window
-    # of dilation_samples entries and returns its maximum at each position.
-    # For booleans, that means True whenever any entry in the window is True,
-    # expanding flagged events to include nearby samples. With a width of 5,
-    # an isolated True also flags the two samples before and after it.
-    # mode="constant", cval=0 treats positions outside the recording as False,
-    # so events do not wrap around or reflect at the recording boundaries.
-    # This adds padding in samples, on top of the blink padding in nanoseconds.
-
-    # Expand the padded blink mask across the configured sample window.
-    blink_dilated: np.ndarray = maximum_filter1d(
-        padded_blinks, dilation_samples, mode="constant", cval=0
-    )
-
-    # Expand physiology spikes to include their nearby samples.
+    # Also exclude nearby samples around sudden pupil or eyelid changes.
+    # Blink intervals already include their extra time and short gaps.
     physio_spike_dilated: np.ndarray = maximum_filter1d(
         physio_spike, dilation_samples, mode="constant", cval=0
     )
+    invalid_physio_mask: np.ndarray = merged_blinks | physio_spike_dilated
+    invalid_gaze_mask: np.ndarray = merged_blinks
 
-    # Expand gaze spikes before intersecting them with blink periods.
-    gaze_spike_dilated: np.ndarray = maximum_filter1d(
-        gaze_spikes, dilation_samples, mode="constant", cval=0
-    )
 
-    # Exclude physiology when either a blink or physiological spike is present.
-    invalid_physio_mask: np.ndarray = blink_dilated | physio_spike_dilated
-
-    # Exclude gaze only where a blink and gaze spike coincide.
-    invalid_gaze_mask: np.ndarray = blink_dilated & gaze_spike_dilated
-
-    # Mask pupil and both apertures using the physiological exclusion rule.
+    # Replace unreliable pupil and eyelid values with NaN (missing).
     signals[invalid_physio_mask, physiology_columns] = np.nan
 
-    # Apply the stricter blink-and-spike exclusion rule to the two gaze columns.
+
+    # Remove gaze throughout every merged blink interval.
     signals[invalid_gaze_mask, signal_gaze_columns] = np.nan
 
-    # Fill missing values at the beginning and end of each physiology channel
-    # with its nearest observed value, matching Geoff's endpoint protection.
-    # This avoids PCHIP extrapolation at the recording edges. Interior gaps
-    # stay unchanged, and these endpoint fills have no gap-length limit.
+
+    # Fill missing pupil and eyelid values at either end with the closest
+    # known value. This matches Geoff's MATLAB code and avoids extending a
+    # curve beyond the measured data. There is no size limit for these edge
+    # gaps. Gaps inside the recording are handled separately below.
+    column: int
     for column in range(physiology_columns.start, physiology_columns.stop):
+
         # This view lets us update the channel directly in signals.
         channel_values: np.ndarray = signals[:, column]
         valid_sample_mask: np.ndarray = ~np.isnan(channel_values)
+
         # np.where returns the indices where the mask is True. Take the first
         # result because this channel has only one dimension.
         valid_sample_indices: np.ndarray = np.where(valid_sample_mask)[0]
@@ -654,28 +1173,37 @@ def clean_eye_data(
         # Fill everything before the first observation with that observation.
         channel_values[:first_valid_index] = channel_values[first_valid_index]
 
-    # Start with masked signals and replace only eligible missing samples.
-    imputed: np.ndarray = signals.copy()
+
+    # Start with the unreliable values removed, then fill short gaps.
+    filled_signals: np.ndarray = signals.copy()
     for column in range(len(signal_columns)):
-        # Use shape-preserving interpolation for physiology and nearest samples for gaze.
-        method: str = "nearest" if column in range(signal_gaze_columns.start, signal_gaze_columns.stop) else "pchip"
 
-        # Compute candidate fills using the more permissive blink gap limit.
-        longer_fill: np.ndarray = _fill_missing(
-            signals[:, column], method, blink_max_gap
-        )
+        # Fill pupil and eyelid gaps with a curve, and gaze gaps with the
+        # nearest known sample.
+        if signal_columns[column] in ("gaze x [px]", "gaze y [px]"):
+            method: str = "nearest"
+        else:
+            method = "pchip"
 
-        # Apply the general gap limit before allowing blink-specific exceptions.
-        imputed[:, column] = _fill_missing(signals[:, column], method, general_max_gap)
+        # Fill up to the blink cap, then reject entire long gaps that never
+        # overlap a blink. A partly overlapping gap uses the blink cap for its
+        # whole length, matching imputeWithBlinkCap in MATLAB.
+        filled_signals[:, column] = _fill_missing(signals[:, column], method, blink_max_gap)
+        gap_boundaries: np.ndarray = find_event_start_ends(np.isnan(signals[:, column]))
+        gap_start: np.integer
+        gap_end: np.integer
+        for gap_start, gap_end in gap_boundaries:
 
-        # Select the blink-related positions allowed to use the longer fill limit.
-        overwrite: np.ndarray = blink_dilated if column < signal_gaze_columns.start else invalid_gaze_mask
+            gap_length: int = gap_end - gap_start + 1
+            overlaps_blink: bool = bool(np.any(merged_blinks[gap_start : gap_end + 1]))
+            if gap_length > general_max_gap and not overlaps_blink:
+                filled_signals[gap_start : gap_end + 1, column] = np.nan
 
-        # Replace only blink-related positions with the longer-gap candidates.
-        imputed[overwrite, column] = longer_fill[overwrite]
 
-    # Smooth physiology and gaze with their respective filters.
-    smoothed_aperture_still_separate: np.ndarray = _smooth_signals(imputed, smoothing_samples)
+    # Smooth pupil and eyelid measurements with nearby medians, and gaze
+    # measurements with small fitted curves.
+    smoothed_aperture_still_separate: np.ndarray = _smooth_signals(filled_signals, smoothing_samples)
+
 
     # Calculate mean aperture and left-minus-right from the separate eye channels.
     smoothed_apertures: np.ndarray = smoothed_aperture_still_separate[:, signal_aperture_columns]
@@ -683,6 +1211,7 @@ def clean_eye_data(
         ~np.isnan(smoothed_apertures), axis=1
     )
     combined_aperture: np.ndarray = np.full(len(smoothed_aperture_still_separate), np.nan)
+
 
     # Average the available eyes. One missing eye uses the other eye's value;
     # two missing eyes stay NaN without an empty-mean warning.
@@ -692,6 +1221,7 @@ def clean_eye_data(
     aperture_difference: np.ndarray = (
         smoothed_aperture_still_separate[:, left_aperture_column] - smoothed_aperture_still_separate[:, right_aperture_column]
     )
+
 
     # Build a separate output matrix with pupil, mean aperture, aperture
     # difference, and gaze x/y. Keep the independently smoothed eyes intact.
@@ -704,53 +1234,59 @@ def clean_eye_data(
         )
     )
 
+
     # Always create the comparison in memory. Display and saving are independent:
     # verbose controls display, while a non-None output path requests a PDF.
-    # The plotting code in the block below is AI-generated and has not been reviewed.
-    # Count observed channels so rows with no observations remain NaN.
-    valid_raw_aperture_counts: np.ndarray = np.sum(~np.isnan(before_masking[:, signal_aperture_columns]), axis=1)
-    raw_aperture_mean: np.ndarray = np.divide(
-        np.nansum(before_masking[:, signal_aperture_columns], axis=1),
-        valid_raw_aperture_counts,
-        out=np.full(len(before_masking[:, signal_aperture_columns]), np.nan),
-        where=valid_raw_aperture_counts > 0,
+    # Average the available eyelid measurements. Leave a row missing when
+    # neither eye has a measurement, just as in the cleaned output above.
+    raw_apertures: np.ndarray = before_masking[:, signal_aperture_columns]
+    has_raw_aperture: np.ndarray = np.any(~np.isnan(raw_apertures), axis=1)
+    raw_aperture_mean: np.ndarray = np.full(len(raw_apertures), np.nan)
+    raw_aperture_mean[has_raw_aperture] = np.nanmean(
+        raw_apertures[has_raw_aperture], axis=1
     )
 
-    # Match MATLAB's pupil_raw/aperture_*_raw/gaze_*_raw snapshots. These
-    # are the aligned, bounded signals before blink/spike censoring.
+
+    # Match the raw values shown by MATLAB. Include gaze outside the camera
+    # image so the plot shows why those samples were removed.
     plot_raw: np.ndarray = np.column_stack(
         (
             before_masking[:, pupil_column],
             raw_aperture_mean,
             before_masking[:, left_aperture_column] - before_masking[:, right_aperture_column],
-            before_masking[:, signal_gaze_columns],
+            gaze_data[valid_gaze_timestamp_mask, 1:],
         )
     )
 
-    # MATLAB's last panel shows original blink intervals, without the
-    # asymmetric padding or dilation used by the cleaning algorithm.
-    raw_blink_changes: np.ndarray = np.zeros(len(valid_gaze_timestamps_ns) + 1, dtype=np.int64)
 
-    # Enter blink intervals at their first included sample.
-    np.add.at(
-        raw_blink_changes, np.searchsorted(valid_gaze_timestamps_ns, blink_start_timestamps_ns, side="left"), 1
-    )
+    # Mark the original recorded blinks separately so the plot can compare
+    # them with the additional blinks found by the cleaner.
+    raw_blinks: np.ndarray = np.zeros(len(valid_gaze_timestamps_ns), dtype=bool)
+    for start_ns, end_ns in zip(blink_start_timestamps_ns, blink_end_timestamps_ns):
 
-    # Leave blink intervals immediately after their last included sample.
-    np.add.at(
-        raw_blink_changes, np.searchsorted(valid_gaze_timestamps_ns, blink_end_timestamps_ns, side="right"), -1
-    )
+        within_blink: np.ndarray = (
+            (valid_gaze_timestamps_ns >= start_ns)
+            & (valid_gaze_timestamps_ns <= end_ns)
+        )
+        raw_blinks[within_blink] = True
 
-    # Convert original interval counts into the blink trace shown in the plot.
-    raw_blinks: np.ndarray = np.cumsum(raw_blink_changes[:-1]) > 0
-    _plot_matlab_summary(
+    _plot_summary(
         relative_timestamps_s,
         plot_raw,
         smoothed_final_data,
         raw_blinks,
+        event_masks={
+            "Merged Blink Mask": merged_blinks,
+            "Inferred (Pupil)": pupil_blinks,
+            "Closed Aperture": closed_lid_blinks,
+            "Aperture Transient": partial_blinks,
+            "Gaze OOB": invalid_gaze_pos_mask[valid_gaze_timestamp_mask],
+        },
+        gaze_bounds=(gaze_x_upper_bound, gaze_y_upper_bound),
         plot_output_path=plot_output_path,
         verbose=verbose,
     )
+
 
     # Record the effective cleaning settings alongside the returned data.
     metadata: dict[str, object] = {
@@ -766,15 +1302,42 @@ def clean_eye_data(
         "general_max_gap": general_max_gap,
         "blink_max_gap": blink_max_gap,
         "smoothing_samples": smoothing_samples,
+        "max_general_gap_s": max_general_gap_s,
+        "max_blink_gap_s": max_blink_gap_s,
+        "min_inter_blink_s": min_inter_blink_s,
+        "baseline_win_s": baseline_win_s,
+        "vel_smooth_s": vel_smooth_s,
+        "drop_thresh_mm": drop_thresh_mm,
+        "max_transient_s": max_transient_s,
+        "vel_down_thresh_mms": vel_down_thresh_mms,
+        "vel_up_thresh_mms": vel_up_thresh_mms,
+        "vel_pad_s": vel_pad_s,
+        "return_win_s": return_win_s,
+        "return_tol_mm": return_tol_mm,
+        "aperture_blink_thresh_mm": aperture_blink_thresh_mm,
+        "min_aperture_blink_dur_s": min_aperture_blink_dur_s,
+        "ap_baseline_win_s": ap_baseline_win_s,
+        "ap_vel_smooth_s": ap_vel_smooth_s,
+        "ap_drop_thresh_mm": ap_drop_thresh_mm,
+        "ap_cand_bridge_s": ap_cand_bridge_s,
+        "ap_min_transient_s": ap_min_transient_s,
+        "ap_max_transient_s": ap_max_transient_s,
+        "ap_vel_down_thresh_mms": ap_vel_down_thresh_mms,
+        "ap_vel_up_thresh_mms": ap_vel_up_thresh_mms,
+        "ap_vel_pad_s": ap_vel_pad_s,
+        "ap_return_win_s": ap_return_win_s,
+        "ap_return_tol_mm": ap_return_tol_mm,
+        "sampling_frequency_hz": sampling_frequency,
         "date_generated": datetime.now(timezone.utc).isoformat(),
         "date_settings_changed": None,
     }
+
 
     # Prepend elapsed time and return the settings that produced these signals.
     return np.column_stack((relative_timestamps_s, smoothed_final_data)), metadata
 
 
-def _plot_matlab_summary(
+def _plot_summary(
     time: np.ndarray,
     raw: np.ndarray,
     cleaned: np.ndarray,
@@ -782,35 +1345,53 @@ def _plot_matlab_summary(
     plot_output_path: str | pathlib.Path | None = None,
     *,
     verbose: bool = True,
+    event_masks: dict[str, np.ndarray] | None = None,
+    gaze_bounds: tuple[int, int] = (640, 480),
 ) -> Figure:
-    """Build the six-panel MATLAB-style figure, optionally saving/displaying it.
+    """Plot raw and cleaned measurements together in six panels.
+
+    Use the same time axis for all panels so changes in eye measurements,
+    gaze, and blink events can be compared. Optionally save or show the plot.
 
     Args:
         time (np.ndarray):
             Elapsed sample times in seconds.
 
         raw (np.ndarray):
-            (N, 5) aligned signals before masking.
+            N rows of pupil size, mean eyelid opening, left-minus-right opening,
+            and gaze x/y, before removing unreliable eye measurements.
 
         cleaned (np.ndarray):
-            (N, 5) cleaned signals in output-column order, excluding time.
+            N rows of cleaned measurements in the same five-column order as raw.
 
         raw_blinks (np.ndarray):
-            Boolean mask of unpadded blink events.
+            Array with True during recorded blinks, before adding extra time.
 
         plot_output_path (str | pathlib.Path | None):
-            Destination for the vector PDF. None leaves the figure unsaved.
+            Path for saving a PDF of the plot. None leaves it unsaved.
 
         verbose (bool):
             Display the figure when True; browser previews display it themselves.
 
+        event_masks (dict[str, np.ndarray] | None):
+            Optional True/False event arrays with keys Merged Blink Mask, Inferred
+            (Pupil),
+            Closed Aperture, Aperture Transient, and Gaze OOB (outside camera bounds).
+
+        gaze_bounds (tuple[int, int]):
+            Upper horizontal and vertical gaze bounds in pixels.
+
     Returns:
-        The Matplotlib figure, optionally saved and displayed without blocking.
+        The Matplotlib figure; showing it lets the calling code keep running.
 
     Notes:
-        Panels show pupil diameter, mean aperture, aperture difference, gaze x,
-        gaze y, and raw blinks. Values are not clipped for display.
+        Panels show pupil size, average eyelid opening, left-minus-right eyelid
+        opening, horizontal gaze, vertical gaze, and blink events. The last panel
+        compares recorded blinks with detected blinks and out-of-bounds gaze when
+        those extra masks are provided. Gaze axes use the camera's pixel limits.
     """
+
+
     # Label each panel with the physical signal it displays.
     titles: tuple[str, ...] = (
         "Pupil Diameter",
@@ -818,8 +1399,10 @@ def _plot_matlab_summary(
         "Eyelid Aperture Difference (Left - Right)",
         "Gaze X",
         "Gaze Y",
-        "Raw Blink Events",
+        "Blink Events and Out-of-Bounds Gaze",
     )
+
+
     # Associate each signal panel with its measurement units.
     units: tuple[str, ...] = (
         "Diameter [mm]",
@@ -831,19 +1414,58 @@ def _plot_matlab_summary(
     )
     figure: Figure
     axes: np.ndarray
+
+
     # Create six aligned panels sharing the same time axis.
     figure, axes = plt.subplots(
         6, 1, figsize=(18, 11), sharex=True, constrained_layout=True
     )
     figure.suptitle("Eye Data Processing: Raw vs Cleaned", fontsize=12, fontweight="bold")
+    column: int
+    axis: Axes
     for column, axis in enumerate(axes[:5]):
+
         axis.plot(time, raw[:, column], "k.", markersize=3, label="Raw")
         axis.plot(time, cleaned[:, column], "r-", linewidth=1, label="Cleaned")
-    axes[0].legend(loc="upper right", framealpha=1, fancybox=False)
-    axes[5].plot(time, raw_blinks.astype(float), "k-", linewidth=1.5)
+
+    axes[5].plot(time, raw_blinks.astype(float), "k-", linewidth=1.5, label="Native (blinks.csv)")
+    if event_masks is not None:
+
+        # Shade the full set of excluded blink samples, then draw each
+        # source separately to show why those samples were marked.
+        axes[5].fill_between(
+            time, event_masks["Merged Blink Mask"].astype(float),
+            color=(0.85, 0.90, 1.0), label="Merged Blink Mask",
+        )
+        event_colors: tuple[tuple[str, str], ...] = (
+            ("Inferred (Pupil)", "r"),
+            ("Closed Aperture", "g"),
+            ("Aperture Transient", "m"),
+            ("Gaze OOB", "b"),
+        )
+        name: str
+        color: str
+        for name, color in event_colors:
+
+            axes[5].plot(
+                time, event_masks[name].astype(float),
+                color=color, linewidth=1.2, label=name,
+            )
+
+
+    upper_bound: int
+    for axis, upper_bound in zip(axes[3:5], gaze_bounds):
+
+        axis.axhline(0, color="b", linestyle="--", linewidth=0.8)
+        axis.axhline(upper_bound, color="b", linestyle="--", linewidth=0.8)
+        axis.set_ylim(0, upper_bound)
+
     axes[5].set_ylim(-0.1, 1.1)
     axes[5].set_xlabel("Time [s]")
+    title: str
+    unit: str
     for axis, title, unit in zip(axes, titles, units):
+
         axis.set_title(title, fontweight="bold")
         axis.set_ylabel(unit)
         axis.grid(alpha=0.3)
@@ -851,21 +1473,35 @@ def _plot_matlab_summary(
         axis.tick_params(axis="y", direction="in")
         axis.spines[["top", "right"]].set_visible(False)
         axis.margins(x=0)
+
+        # Keep each legend beside its panel so it does not cover the data.
+        # The constrained layout leaves room for these legends when saving too.
+        axis.legend(
+            loc="upper left", bbox_to_anchor=(1.01, 1),
+            fontsize="small", framealpha=1, fancybox=False,
+        )
+
     figure.set_label("Eye Data Processing: Raw vs Cleaned")
+
+
     # Create the PDF destination folder if this is its first output.
     if plot_output_path is not None:
         output_path: pathlib.Path = pathlib.Path(plot_output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+
         # Preserve line and text quality by saving the comparison as a vector PDF.
         figure.savefig(output_path, format="pdf")
+
+
     # Display the figure without stopping a notebook or batch run.
     if verbose:
         plt.show(block=False)
+
     return figure
 
 
 def main() -> None:
-    """Select recording folders, clean eye data, and optionally save a CSV.
+    """Select recording folders, clean their eye data, and optionally save a CSV.
 
     Args:
         None.
@@ -874,15 +1510,18 @@ def main() -> None:
         None.
 
     Notes:
-        Runs an interactive Tk folder selector and displays Matplotlib figures.
-        The optional CSV contains the data array; metadata is returned by
-        clean_eye_data for programmatic callers.
+        Open a folder-selection window, then clean and plot the selected data.
+        The optional CSV contains the cleaned measurements. To receive the
+        settings dictionary as well, call clean_eye_data directly from Python.
     """
+
+
     # Create the folder-selection window before constructing its controls.
     root: tk.Tk = tk.Tk()
     root.title("Eye Tracking · Data Cleaning")
     root.geometry("780x480")
     root.minsize(680, 440)
+
 
     # Define shared widget styles for the folder-selection interface.
     style: ttk.Style = ttk.Style(root)
@@ -892,35 +1531,45 @@ def main() -> None:
     style.configure("Folder.TButton", padding=(12, 18))
     style.configure("Run.TButton", padding=(18, 8))
 
+
     # Store the selected raw-data folder in a Tk-managed string.
     raw_path: tk.StringVar = tk.StringVar(root, value="")
+
+
     # Store the selected mapped-gaze folder independently of the raw folder.
     mapped_path: tk.StringVar = tk.StringVar(root, value="")
+
+
     # Track the optional CSV destination chosen by the user.
     output_path: tk.StringVar = tk.StringVar(root, value="")
+
+
     # Display whether the selected inputs are ready for processing.
     status: tk.StringVar = tk.StringVar(
         root, value="Choose both input folders to continue."
     )
+
+
     # Distinguish pressing Run from closing the selection window.
     run_requested: bool = False
 
     def select_folder(path: tk.StringVar, title: str) -> None:
-        """Select an input folder and update the run-button state.
+        """Choose an input folder and enable Run once both input folders are selected.
 
         Args:
             path (tk.StringVar):
-                Tk variable receiving the chosen folder.
+                Text variable in the window that stores the selected folder path.
 
             title (str):
-                Folder-dialog title.
+                Title shown above the folder chooser.
 
         Returns:
             None.
 
         Notes:
-            Cancellation preserves the current selection.
+            Canceling the dialog keeps the previously selected folder.
         """
+
         # Open the selection dialog and retain its result for cancellation handling.
         selected: str = filedialog.askdirectory(
             parent=root,
@@ -930,6 +1579,7 @@ def main() -> None:
         )
         if selected:
             path.set(selected)
+
         # Enable cleaning only after both input folders have been selected.
         ready: bool = bool(raw_path.get() and mapped_path.get())
         run_button.configure(state="normal" if ready else "disabled")
@@ -939,22 +1589,25 @@ def main() -> None:
             else "Choose both input folders to continue."
         )
 
-    def select_output() -> None:
-        """Choose the optional cleaned-data CSV destination.
+    def select_output(event: tk.Event | None = None) -> None:
+        """Choose where to save the optional CSV of cleaned measurements.
 
         Args:
-            None.
+            event (tk.Event | None):
+                Optional click event from the output field; not used.
 
         Returns:
             None.
 
         Notes:
-            Cancellation preserves the current destination.
+            Canceling the dialog keeps the previously selected save location.
         """
+
         # Use the previous output selection to initialize the save dialog.
         current: pathlib.Path | None = (
             pathlib.Path(output_path.get()) if output_path.get() else None
         )
+
         # Open the selection dialog and retain its result for cancellation handling.
         selected: str = filedialog.asksaveasfilename(
             parent=root,
@@ -972,7 +1625,7 @@ def main() -> None:
             output_path.set(selected)
 
     def run() -> None:
-        """Request cleaning and exit the folder-selection event loop.
+        """Record that Run was clicked and finish waiting for folder selections.
 
         Args:
             None.
@@ -981,12 +1634,14 @@ def main() -> None:
             None.
 
         Notes:
-            Processing starts after the event loop returns.
+            The main function starts cleaning after the folder-selection loop finishes.
         """
         nonlocal run_requested
+
         # Distinguish pressing Run from closing the selection window.
         run_requested = True
         root.quit()
+
 
     # Create the container that holds the folder and output controls.
     content: ttk.Frame = ttk.Frame(root, padding=24)
@@ -1003,12 +1658,17 @@ def main() -> None:
         style="Subtitle.TLabel",
     ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 20))
 
+    column: int
+    label: str
+    path: tk.StringVar
+    description: str
     for column, (label, path, description) in enumerate(
         (
             ("RAW", raw_path, "Eye states and blink exports"),
             ("MAPPED", mapped_path, "Alternative camera gaze export"),
         )
     ):
+
         # Group one input-folder button with its label and selected path.
         frame: ttk.Frame = ttk.Frame(
             content, padding=14, relief="groove", borderwidth=1
@@ -1022,17 +1682,17 @@ def main() -> None:
         )
         ttk.Label(frame, text=label, style="Section.TLabel").pack(anchor="w")
         ttk.Label(frame, text=description).pack(anchor="w", pady=(4, 12))
+
         # Bind this folder button to its own path variable and dialog title.
         box: ttk.Button = ttk.Button(
             frame,
             text="Choose folder…",
             style="Folder.TButton",
-            command=lambda value=path, name=label: select_folder(
-                value, f"Select {name} folder"
-            ),
+            command=partial(select_folder, path, f"Select {label} folder"),
         )
         box.pack(fill="x")
         ttk.Label(frame, textvariable=path, wraplength=290).pack(fill="x", pady=(10, 0))
+
 
     # Group the optional CSV destination controls below the inputs.
     output_frame: ttk.Frame = ttk.Frame(content)
@@ -1041,16 +1701,18 @@ def main() -> None:
     ttk.Label(output_frame, text="CSV OUTPUT · Optional", style="Section.TLabel").grid(
         row=0, column=0, columnspan=3, sticky="w", pady=(0, 8)
     )
+
+
     # Show the destination read-only so selection goes through the save dialog.
     output_entry: ttk.Entry = ttk.Entry(
         output_frame, textvariable=output_path, state="readonly"
     )
     output_entry.grid(row=1, column=0, sticky="ew")
-    output_entry.bind("<Button-1>", lambda event: select_output())
+    output_entry.bind("<Button-1>", select_output)
     ttk.Button(output_frame, text="Save as…", command=select_output).grid(
         row=1, column=1, padx=(8, 0)
     )
-    ttk.Button(output_frame, text="Clear", command=lambda: output_path.set("")).grid(
+    ttk.Button(output_frame, text="Clear", command=partial(output_path.set, "")).grid(
         row=1, column=2, padx=(4, 0)
     )
     ttk.Label(output_frame, text="Leave blank to plot without saving a file.").grid(
@@ -1061,6 +1723,8 @@ def main() -> None:
         row=5, column=0, columnspan=2, sticky="ew", pady=(18, 12)
     )
     ttk.Label(content, textvariable=status).grid(row=6, column=0, sticky="w")
+
+
     # Keep the processing button disabled until both input folders are ready.
     run_button: ttk.Button = ttk.Button(
         content,
@@ -1072,13 +1736,17 @@ def main() -> None:
     run_button.grid(row=6, column=1, sticky="e")
     root.protocol("WM_DELETE_WINDOW", root.quit)
 
+    error: Exception
     try:
+
         root.mainloop()
         if not run_requested:
             return
+
         root.withdraw()
         cleaned_data: np.ndarray
         metadata: dict[str, object]
+
         # Run cleaning and separate the numerical output from its settings.
         cleaned_data, metadata = clean_eye_data(
             raw_path.get(),
@@ -1099,6 +1767,7 @@ def main() -> None:
                 "gaze x [px]",
                 "gaze y [px]",
             )
+
             # Label the cleaned array columns before writing the optional CSV.
             cleaned_df: pd.DataFrame = pd.DataFrame(
                 cleaned_data, columns=output_columns

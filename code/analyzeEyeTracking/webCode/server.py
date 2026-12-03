@@ -43,10 +43,32 @@ PARAMETER_LABELS: dict[str, str] = {
     "blink_post_ns": "Padding after a blink (ns)",
     "gaze_x_upper_bound": "Maximum gaze X (pixels)",
     "gaze_y_upper_bound": "Maximum gaze Y (pixels)",
-    "gaze_spike_threshold": "Maximum gaze change per sample (pixels)",
     "dilation_samples": "Mask dilation window (samples)",
-    "general_max_gap": "General fill gap (sample-index distance)",
-    "blink_max_gap": "Blink fill gap (sample-index distance)",
+    "max_general_gap_s": "General fill gap (seconds)",
+    "max_blink_gap_s": "Blink fill gap (seconds)",
+    "min_inter_blink_s": "Maximum gap between merged blinks (seconds)",
+    "baseline_win_s": "Pupil baseline window (seconds)",
+    "vel_smooth_s": "Pupil velocity smoothing (seconds)",
+    "drop_thresh_mm": "Pupil drop below baseline (mm)",
+    "max_transient_s": "Maximum pupil transient duration (seconds)",
+    "vel_down_thresh_mms": "Pupil closing velocity threshold (mm/s)",
+    "vel_up_thresh_mms": "Pupil recovery velocity threshold (mm/s)",
+    "vel_pad_s": "Pupil velocity search padding (seconds)",
+    "return_win_s": "Pupil recovery window (seconds)",
+    "return_tol_mm": "Pupil recovery tolerance (mm)",
+    "aperture_blink_thresh_mm": "Closed eyelid threshold (mm)",
+    "min_aperture_blink_dur_s": "Minimum eyelid closure duration (seconds)",
+    "ap_baseline_win_s": "Eyelid baseline window (seconds)",
+    "ap_vel_smooth_s": "Eyelid velocity smoothing (seconds)",
+    "ap_drop_thresh_mm": "Partial blink aperture drop (mm)",
+    "ap_cand_bridge_s": "Bridge gaps within partial blinks (seconds)",
+    "ap_min_transient_s": "Minimum partial blink duration (seconds)",
+    "ap_max_transient_s": "Maximum partial blink duration (seconds)",
+    "ap_vel_down_thresh_mms": "Eyelid closing velocity threshold (mm/s)",
+    "ap_vel_up_thresh_mms": "Eyelid reopening velocity threshold (mm/s)",
+    "ap_vel_pad_s": "Eyelid velocity search padding (seconds)",
+    "ap_return_win_s": "Eyelid recovery window (seconds)",
+    "ap_return_tol_mm": "Eyelid recovery tolerance (mm)",
     "smoothing_samples": "Smoothing window (positive odd samples)",
 }
 PARAMETER_DEFAULTS: dict = {
@@ -69,7 +91,7 @@ def validate_parameters(parameters: dict) -> dict:
     source of sample selection, filtering, interpolation, and smoothing.
     """
     if not isinstance(parameters, dict) or set(parameters) != set(PARAMETER_DEFAULTS):
-        raise ValueError("Cleaning metadata must contain all 13 supported parameter fields.")
+        raise ValueError("Cleaning metadata must contain all supported parameter fields.")
 
     validated: dict = {}
     for name, default in PARAMETER_DEFAULTS.items():
@@ -84,8 +106,9 @@ def validate_parameters(parameters: dict) -> dict:
         for number in values:
             if isinstance(number, bool) or not isinstance(number, (int, float)):
                 raise ValueError(f"{name} must be numeric.")
-            if not math.isfinite(number) or number < 0:
-                raise ValueError(f"{name} must be finite and nonnegative.")
+            allows_negative: bool = name in ("vel_down_thresh_mms", "ap_vel_down_thresh_mms")
+            if not math.isfinite(number) or (number < 0 and not allows_negative):
+                raise ValueError(f"{name} must be finite and use a valid sign.")
 
         if isinstance(default, int):
             if int(value) != value:
@@ -103,7 +126,9 @@ def read_parameters(eye_data_directory: Path) -> dict:
     """Load the settings saved for this recording without changing the file."""
     with (eye_data_directory / "eye_cleaning_metadata.pkl").open("rb") as metadata_file:
         parameters = MetadataUnpickler(metadata_file).load()
-    return validate_parameters({name: parameters[name] for name in PARAMETER_DEFAULTS})
+    # Earlier metadata used fixed sample gaps and had no inferred-blink settings.
+    # Use the current time-based defaults for fields absent from those files.
+    return validate_parameters({name: parameters.get(name, default) for name, default in PARAMETER_DEFAULTS.items()})
 
 
 def save_settings_and_plot(eye_directory: Path, parameters: dict) -> dict:
@@ -124,6 +149,9 @@ def save_settings_and_plot(eye_directory: Path, parameters: dict) -> dict:
             plot_output_path=staged_pdf, **parameters)
         # Update settings only: preserve the original generation timestamp.
         metadata.update({name: effective[name] for name in PARAMETER_DEFAULTS})
+        # Keep derived sample caps consistent with edited time-based settings.
+        for name in ("general_max_gap", "blink_max_gap", "sampling_frequency_hz"):
+            metadata[name] = effective[name]
         # Older metadata has no known generation date; do not invent one.
         metadata.setdefault("date_generated", None)
         metadata["date_settings_changed"] = datetime.now(timezone.utc).isoformat()

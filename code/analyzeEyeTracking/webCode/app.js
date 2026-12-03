@@ -123,12 +123,25 @@ const parameterGroups = [
       fields: [["pupil_change_threshold", "Pupil"], ["aperture_change_threshold", "Mean aperture"]] },
     { title: "Gaze position bounds (px)", note: "Discard gaze outside the image: below 0 or above the X/Y limit. Both endpoints are kept.",
       fields: [["gaze_x_upper_bound", "X maximum"], ["gaze_y_upper_bound", "Y maximum"]] },
-    { title: "Sudden gaze movement (px/sample)", note: "Flag gaze that moves farther than this distance between samples. Equality is allowed; the cleaner combines this flag with blink detection.",
-      fields: [["gaze_spike_threshold", "Distance threshold"]] },
     { title: "Blink padding (ns)", note: "Extend each blink by these amounts before and after it. Samples at both extended endpoints are included. 1,000,000 ns = 1 ms.",
       fields: [["blink_pre_ns", "Before"], ["blink_post_ns", "After"]] },
-    { title: "Fill limits (sample-index distance)", note: "Fill missing stretches only when their sample-index distance is at most this limit. The distance includes the bounding valid samples.",
-      fields: [["general_max_gap", "Other gaps"], ["blink_max_gap", "Blink gaps"]] },
+    { title: "Fill limits (seconds)", note: "Fill short tracking losses up to the general limit. A missing stretch overlapping a blink uses the longer blink limit.",
+      fields: [["max_general_gap_s", "Other gaps"], ["max_blink_gap_s", "Blink gaps"]] },
+    { title: "Blink merging (seconds)", note: "Join padded blinks separated by no more than this interval. Gaze is removed throughout merged blinks.",
+      fields: [["min_inter_blink_s", "Maximum interval"]] },
+    { title: "Pupil blink detection", note: "Detect brief pupil drops with rapid constriction or recovery and a return toward the local baseline.",
+      fields: [["baseline_win_s", "Baseline window (s)"], ["vel_smooth_s", "Velocity smoothing (s)"],
+        ["drop_thresh_mm", "Minimum drop (mm)"], ["max_transient_s", "Maximum duration (s)"],
+        ["vel_down_thresh_mms", "Closing velocity (mm/s)"], ["vel_up_thresh_mms", "Recovery velocity (mm/s)"],
+        ["vel_pad_s", "Velocity padding (s)"], ["return_win_s", "Recovery window (s)"], ["return_tol_mm", "Recovery tolerance (mm)"]] },
+    { title: "Closed eyelid detection", note: "Detect sustained low mean aperture even when no native blink is reported.",
+      fields: [["aperture_blink_thresh_mm", "Aperture threshold (mm)"], ["min_aperture_blink_dur_s", "Minimum duration (s)"]] },
+    { title: "Partial blink detection", note: "Require rapid closing and reopening, followed by recovery toward the open-lid baseline.",
+      fields: [["ap_baseline_win_s", "Baseline window (s)"], ["ap_vel_smooth_s", "Velocity smoothing (s)"],
+        ["ap_drop_thresh_mm", "Minimum drop (mm)"], ["ap_cand_bridge_s", "Bridge within dip (s)"],
+        ["ap_min_transient_s", "Minimum duration (s)"], ["ap_max_transient_s", "Maximum duration (s)"],
+        ["ap_vel_down_thresh_mms", "Closing velocity (mm/s)"], ["ap_vel_up_thresh_mms", "Reopening velocity (mm/s)"],
+        ["ap_vel_pad_s", "Velocity padding (s)"], ["ap_return_win_s", "Recovery window (s)"], ["ap_return_tol_mm", "Recovery tolerance (mm)"]] },
     { title: "Window sizes (samples)", note: "Mask width extends rejected regions to neighboring samples. Smoothing width reduces short fluctuations. Both are at least 1; smoothing must be odd.",
       fields: [["dilation_samples", "Mask width"], ["smoothing_samples", "Smoothing width"]] },
 ];
@@ -138,7 +151,7 @@ function displayParameters(parameters) {
     // The data-parameter attribute preserves the existing request format.
     parameterFields.replaceChildren();
     const integerParameters = ["blink_pre_ns", "blink_post_ns", "gaze_x_upper_bound",
-        "gaze_y_upper_bound", "dilation_samples", "general_max_gap", "blink_max_gap"];
+        "gaze_y_upper_bound", "dilation_samples"];
     for (const group of parameterGroups) {
         const section = document.createElement("div");
         section.className = "parameter-group";
@@ -156,7 +169,9 @@ function displayParameters(parameters) {
             input.id = label.htmlFor;
             input.type = "number";
             input.required = true;
-            input.min = ["dilation_samples", "smoothing_samples"].includes(name) ? "1" : "0";
+            if (!["vel_down_thresh_mms", "ap_vel_down_thresh_mms"].includes(name)) {
+                input.min = ["dilation_samples", "smoothing_samples"].includes(name) ? "1" : "0";
+            }
             input.step = name === "smoothing_samples" ? "2" :
                 (integerParameters.includes(name) ? "1" : "any");
             input.value = Array.isArray(parameters[name]) ? parameters[name][index] : parameters[name];

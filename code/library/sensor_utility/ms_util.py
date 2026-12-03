@@ -990,9 +990,54 @@ def reading_to_df(readings: np.ndarray,
     # Return the DF
     return df 
 
+def ms_timestamps_from_chunks(
+    raw_chunks_path: str | Path,
+    verbose: bool = False,
+) -> np.ndarray:
+    """Load and concatenate MS timestamp chunks in natural filename order.
+
+    Args:
+        raw_chunks_path: Directory containing the MS metadata chunks.
+        convert_to_seconds: Return stored seconds when True; return nanoseconds
+            when False, matching the world timestamp helper's output units.
+        verbose: Whether to display chunk-loading progress.
+
+    Returns:
+        One-dimensional NumPy array of MS timestamps in the requested units.
+
+    Raises:
+        FileNotFoundError: The recording path does not exist.
+        NotADirectoryError: The recording path is not a directory.
+        AssertionError: No MS metadata chunks are found.
+
+    Notes:
+        MS metadata stores seconds. Empty chunks contribute no samples, and
+        gaps are preserved without inserting timestamps or applying offsets.
+    """
+    # Validate the directory before collecting its naturally sorted chunks.
+    recording_path: Path = Path(raw_chunks_path).expanduser()
+    if not recording_path.exists():
+        raise FileNotFoundError(recording_path)
+    if not recording_path.is_dir():
+        raise NotADirectoryError(recording_path)
+
+    chunks: list[Path] = natsorted([
+        path for path in recording_path.iterdir()
+        if path.is_file() and path.name.startswith("ms") and "metadata" in path.name
+    ])
+    assert chunks, f"0 MS metadata chunks found @ {recording_path}"
+
+    # Flatten each stored chunk, preserving sample order and recording gaps.
+    iterator: Iterable[Path] = tqdm(chunks, desc="Loading MS timestamps") if verbose else chunks
+    timestamps: np.ndarray = np.concatenate([np.load(path).flatten() for path in iterator])
+
+    # Stored timestamps already use seconds
+    return timestamps
+
+
 def ms_data_from_chunks(recording_path: str,
                         verbose: bool=False
-                       ) -> np.ndarray:
+                       ) -> tuple[np.ndarray, np.ndarray]:
     """Load and concatenate MS data and metadata chunks from a recording.
 
     Reads all minispectrometer chunk files from the given recording
@@ -1006,12 +1051,17 @@ def ms_data_from_chunks(recording_path: str,
     Returns:
         A tuple of ``(data, metadata)`` where ``data`` is a numpy array
         of shape ``(total_readings, n_channels)`` and ``metadata`` is a
-        flattened numpy array of timestamps.
+        flattened numpy array of timestamps in seconds.
 
     Raises:
         AssertionError: If no MS chunks are found or if the number of data
             chunks does not match the number of metadata chunks.
+        ValueError: Concatenated data and timestamps have different lengths.
         Exception: If chunk shapes are incompatible for concatenation.
+
+    Notes:
+        Timestamp loading is shared with ms_timestamps_from_chunks. No gaps
+        are filled and no sensor timing offsets are applied.
     """
     # First, we need to find all of the MS chunks
     ms_data_chunks: list[str] = natsorted([os.path.join(recording_path, filename)
@@ -1032,19 +1082,16 @@ def ms_data_from_chunks(recording_path: str,
     # Initialize the output variables 
     # that will have all the chunk data joined 
     data: list[np.ndarray] | np.ndarray = []
-    metadata: list[np.ndarray] | np.ndarray = []
 
     # Once we have the paths to the MS chunks, we will simply read them in 
     path_iterator: Iterable = range(len(ms_data_chunks)) if verbose is False else tqdm(range(len(ms_data_chunks)), desc="Loading MS chunks")
     for chunk_num in path_iterator:
         # Retrieve the path to this chunk 
         data_chunk_path: str = ms_data_chunks[chunk_num]
-        metadata_chunk_path: str = ms_metadata_chunks[chunk_num]
 
         # Parse the buffer, selecting only the AS chip
         data_buffer: np.ndarray = np.load(data_chunk_path)
         data_chunk: np.ndarray = parse_readings(data_buffer)[0].to_numpy() 
-        metadata_chunk: np.ndarray = np.load(metadata_chunk_path).flatten()
 
         # The last chunk may be empty, so just skip it if so
         if(len(data_chunk) == 0):
@@ -1052,7 +1099,6 @@ def ms_data_from_chunks(recording_path: str,
 
         # Save this data in the running ararys         
         data.append(data_chunk)
-        metadata.append(metadata_chunk)
 
     # Convert to np.ndarray 
     # and flatten to 1 long table of N channels for 
@@ -1064,13 +1110,10 @@ def ms_data_from_chunks(recording_path: str,
             print(f"Chunk: {idx} | Shape: {chunk.shape}")
         raise Exception("Shape error when converting data to numpy array")
     
-    try:
-        metadata = np.concatenate(metadata).flatten() 
-    except:
-        for idx, chunk in enumerate(metadata):
-            print(f"Chunk: {idx} | Shape: {chunk.shape}")
-        raise Exception("Error when converting metadata to numpy array")
-    
+    # Use our already existing function even if this repeats work so as not to copy implementation
+    metadata: np.ndarray = ms_timestamps_from_chunks(recording_path, verbose=verbose)
+    if len(data) != len(metadata):
+        raise ValueError(f"MS data and timestamps have different lengths @ {recording_path}")
 
     return data, metadata
 

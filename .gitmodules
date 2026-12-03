@@ -1,3 +1,6 @@
 [submodule "code/libraries_python/pylids"]
 	path = code/libraries_python/pylids
 	url = git@github.com:piecesofmindlab/pylids.git
+[submodule "egocentric_video_mapper"]
+	path = code/alignSensors/pythonCode/egocentric_video_mapper
+	url = https://github.com/pupil-labs/egocentric_video_mapper.git

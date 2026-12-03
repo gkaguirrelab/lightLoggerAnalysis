@@ -11,8 +11,8 @@ function plotParticipantState(raw_dir, processing_dir, output_dir, subject_id, a
 %   rotational velocity, gaze angles, eye state (aperture, pupil, blinks),
 %   and illuminance; (2) gaze-vs-head correlation scatter plots; (3)
 %   activity-vs-eye-state correlations; and (4) illuminance-vs-eye-state
-%   correlations. Sensor data are temporally aligned using Neon timestamps,
-%   world camera timestamps, and a configurable world-to-AS temporal offset.
+%   correlations. Sensor data are aligned on the GKA clock by align_timestamps,
+%   including the MS calibration offset from ms_util.
 %
 % Inputs:
 %   raw_dir               - String. Path to the raw recording directory.
@@ -40,7 +40,8 @@ function plotParticipantState(raw_dir, processing_dir, output_dir, subject_id, a
 %   'force_recalc'                  - Logical (default: false). Force reload of
 %                                     Python utility libraries.
 %   'w_as_offset'                   - Scalar double (default: -139.354). World-to-AS
-%                                     temporal offset in milliseconds.
+%                                     temporal offset in milliseconds. Must match
+%                                     ms_util.MS_TIME_OFFSET; applied by the shared alignment.
 %   'active_threshold'              - Scalar double (default: 0.025). ENMO threshold
 %                                     for active/inactive classification.
 %   'outdoor_threshold'             - Scalar double (default: 10^2.5). Illuminance
@@ -176,10 +177,17 @@ function plotParticipantState(raw_dir, processing_dir, output_dir, subject_id, a
         assert(exist(path_to_gka_world_timestamps_neon_time, 'file') ~= 0, ...
         sprintf('Path %s does not exist', path_to_gka_world_timestamps_neon_time));
     
-        % At this point, everything is in Neon time
-        [world_t, ms_t, ms_v] = load_ms_world_timestamps_and_data(path_to_raw_recording, path_to_gka_world_timestamps_neon_time, world_util, ms_util); 
+        % Put all streams on the GKA clock using the shared Python alignment.
+        % Keep nanosecond units here for the existing MATLAB calculations.
+        if options.w_as_offset ~= double(ms_util.MS_TIME_OFFSET)
+            error("w_as_offset must match ms_util.MS_TIME_OFFSET; the shared alignment applies this correction once.");
+        end
+        [world_t, ms_t, ms_v, IMUdata, eyeStateData, blinkData, gazeData] = ...
+            load_ms_world_timestamps_and_data(path_to_raw_recording, ...
+                path_to_gka_world_timestamps_neon_time, ms_util, ...
+                IMUdata, eyeStateData, blinkData, gazeData);
     
-        % With this information, we can also get the start/ending time of the activity in neon time 
+        % With this information, we can also get the start/ending time of the activity in GKA time
         tag_task_start_end_frames = load(path_to_activity_start_end).tag_task_start_end; 
     
         % Clip the tag start end to the world t length 
@@ -189,18 +197,12 @@ function plotParticipantState(raw_dir, processing_dir, output_dir, subject_id, a
         task_start_end_frames = tag_task_start_end_frames.task; 
         tag_start_end_frames  = max(min(tag_start_end_frames,  numel(world_t)), 1);
         task_start_end_frames = max(min(task_start_end_frames, numel(world_t)), 1);
-        tag_start_end_neon_time = world_t(tag_start_end_frames); 
-        task_start_end_neon_time = world_t(task_start_end_frames);
+        tag_start_end_gka_time = world_t(tag_start_end_frames);
+        task_start_end_gka_time = world_t(task_start_end_frames);
     
     
-        % We know the temporal offset (W-AS) is options.w_as_offset milliseconds. 
-        % Therefore, we apply this correction now to the Nanosecond time 
-        % Given that it is negative, it implies that the world is BEHIND 
-        % the MS, so subtract this offset from the MS to bring them onto the same 
-        % time
-        offset_in_nanoseconds = options.w_as_offset * 1e6; 
-        ms_t = ms_t + offset_in_nanoseconds; 
-    
+        % The shared alignment already applied the MS offset in GKA seconds.
+
         % Convert MS counts to absolute illuminance
         MS2illum_lux = msCounts2Illuminance(ms_v);
         meanLux = mean(MS2illum_lux, 'omitnan');
@@ -222,7 +224,7 @@ function plotParticipantState(raw_dir, processing_dir, output_dir, subject_id, a
     if options.include_luminance
         timeMinMS = (double(ms_t) - double(t0)) / 1e9 / 60;
         timeMinTask = ...
-            (double(task_start_end_neon_time) - double(t0)) / 1e9 / 60;
+            (double(task_start_end_gka_time) - double(t0)) / 1e9 / 60;
     else
         timeMinMS = [];
         timeMinTask = [];
@@ -895,158 +897,83 @@ function plotParticipantState(raw_dir, processing_dir, output_dir, subject_id, a
 end
 
 % Load in the world timestamps 
-function world_t = load_world_gka_neon_timestamps(path)
-% Internal helper to load world gka neon timestamps.
+function [world_t, ms_t, ms_v, IMUdata, eyeStateData, blinkData, gazeData] = ...
+    load_ms_world_timestamps_and_data(path_to_raw_recording, ...
+        path_to_gka_world_timestamps_neon_time, ms_util, ...
+        IMUdata, eyeStateData, blinkData, gazeData)
+% Load world/MS data and align all participant-state streams to GKA time.
 %
-% Syntax:
-%   world_t = load_world_gka_neon_timestamps(path)
-%
-% Description:
-%   This local helper function internal helper to load world gka neon timestamps within its parent workflow.
 % Inputs:
-%   path                     - Path-like input used by the function.
+%   path_to_raw_recording - GKA directory containing the raw chunks.
+%   path_to_gka_world_timestamps_neon_time - Mapper camera timestamp CSV.
+%   ms_util - Imported Python MS utility module.
+%   IMUdata, eyeStateData, blinkData, gazeData - Neon tables in nanoseconds.
 %
 % Outputs:
-%   world_t                  - Output produced by the function.
+%   world_t, ms_t - GKA timestamps in nanoseconds for existing MATLAB callers.
+%   ms_v - Original MS measurements.
+%   IMUdata, eyeStateData, blinkData, gazeData - Tables with GKA timestamps.
 %
-% Examples:
-%{
-    % See plotParticipantState.m for usage context.
-%}
+% Notes:
+%   Clock interpolation and the MS offset are handled by align_timestamps.
+%   Both blink boundaries are converted. Frame arrays must match exactly;
+%   mismatched recordings are not silently cropped.
 
-    opts = detectImportOptions(path, 'VariableNamingRule', 'preserve');
-
-    % Force timestamp column to int64 (preserves ns precision)
-    opts = setvartype(opts, 'timestamp [ns]', 'uint64');
-
-    world_timestamps_table = readtable(path, opts); 
-    world_t = uint64(world_timestamps_table.('timestamp [ns]')); 
-    
-    return 
-
-end 
-
-
-function [world_t, ms_t, ms_v] = load_ms_world_timestamps_and_data(path_to_raw_recording,  path_to_gka_world_timestamps_neon_time, world_util, ms_util)
-% Internal helper to load ms world timestamps and data.
-%
-% Syntax:
-%   world_t, ms_t, ms_v = load_ms_world_timestamps_and_data(path_to_raw_recording, path_to_gka_world_timestamps_neon_time, world_util, ms_util)
-%
-% Description:
-%   This local helper function internal helper to load ms world timestamps and data within its parent workflow.
-% Inputs:
-%   path_to_raw_recording    - Path-like input used by the function.
-%   path_to_gka_world_timestamps_neon_time - Path-like input used by the function.
-%   world_util               - Input used by the function.
-%   ms_util                  - Input used by the function.
-%
-% Outputs:
-%   world_t                  - Output produced by the function.
-%   ms_t                     - Output produced by the function.
-%   ms_v                     - Output produced by the function.
-%
-% Examples:
-%{
-    % See plotParticipantState.m for usage context.
-%}
-
-    gka_world_timestamps_gka_time = int64( world_util.world_timestamps_from_chunks(path_to_raw_recording, py.False) )'; % nanoseconds  
-    ms_data_and_timestamps = cell(ms_util.ms_data_from_chunks(path_to_raw_recording));
-    ms_data = double(ms_data_and_timestamps{1}); 
-    ms_timestamps_gka_time = int64(ms_data_and_timestamps{2} * (10 ^ 9))'; % nanoseconds 
-
-    %load egocentric video mapper timestamps for converting between gka and
-    %neon
-    gka_world_timestamps_neon_time = int64(load_world_gka_neon_timestamps(path_to_gka_world_timestamps_neon_time)); 
-
-    % Assert these two have the same length
-    num_gka_world_timestamps_gka_time = numel(gka_world_timestamps_gka_time);
-    num_gka_world_timestamps_neon_time = numel(gka_world_timestamps_neon_time);
-    num_frames_diff = abs(num_gka_world_timestamps_gka_time - num_gka_world_timestamps_neon_time); 
-    if(num_gka_world_timestamps_gka_time ~= num_gka_world_timestamps_neon_time)
-        warning("Num timestamps GKA time: %d ~= num timestamps Neon time: %d\n", num_gka_world_timestamps_gka_time, num_gka_world_timestamps_neon_time);
-
-        % If the difference is a rounding error, just take the minimum number existing
-        if(num_frames_diff > 10)
-            error("Difference is %d frames. Likely programmatic error somewhere", num_frames_diff); 
-        end
-        
-        warning("Difference is =< 10 frames. Cropping to minimum size");
-
-        if(num_gka_world_timestamps_gka_time < num_gka_world_timestamps_neon_time)
-            gka_world_timestamps_neon_time = gka_world_timestamps_neon_time(1:num_gka_world_timestamps_gka_time);
-        else    
-            num_gka_world_timestamps_gka_time = gka_world_timestamps_gka_time(1:num_gka_world_timestamps_neon_time);
-        end 
-
-
-
-    end   
-    
-    % Now, let's do matching between the world timestamps and the MS 
-    
-    % First, let's find the nearest neighbor timestamp 
-    % because it is very unlikely that timestamps will be 
-    % exactly equal on the nanosecond level 
-    double_ms_timestamps_gka_time = double(ms_timestamps_gka_time);
-    double_world_timestamps_gka_time = double(gka_world_timestamps_gka_time); 
-    anchorpoint_diff_magnitude = inf; 
-    world_anchorpoint_idx = inf; 
-    ms_anchorpoint_idx = inf; 
-    for ii = 1:numel(gka_world_timestamps_gka_time)
-        gka_world_current_timestamp = double_world_timestamps_gka_time(ii);
-        [nearest_neighbor_diff, nearest_neighbor_idx] = min(abs(gka_world_current_timestamp - double_ms_timestamps_gka_time));
-        if(nearest_neighbor_diff < anchorpoint_diff_magnitude)
-            world_anchorpoint_idx = ii; 
-            ms_anchorpoint_idx = nearest_neighbor_idx; 
-            anchorpoint_diff_magnitude = nearest_neighbor_diff;
-        end 
+    % Locate the shared alignment module relative to this MATLAB file.
+    alignment_path = fullfile(fileparts(fileparts(mfilename('fullpath'))), ...
+        "alignSensors", "pythonCode");
+    if count(py.sys.path, char(alignment_path)) == 0
+        insert(py.sys.path, int32(0), char(alignment_path));
     end
-    
+    alignment_util = py.importlib.import_module('align_sensors');
+    numpy = py.importlib.import_module('numpy');
+    pandas = py.importlib.import_module('pandas');
 
-    % Now we have the anchorpoint. We will set all other timestamps to be with respect to this 
-    ms_t = zeros(numel(ms_timestamps_gka_time), 1, 'int64'); 
-    anchorpoint_diff_with_directionality = ms_timestamps_gka_time(ms_anchorpoint_idx) - gka_world_timestamps_gka_time(world_anchorpoint_idx);
-    ms_t(ms_anchorpoint_idx) = gka_world_timestamps_neon_time(world_anchorpoint_idx) + anchorpoint_diff_with_directionality; 
+    % Load MS values once and pass their original timestamps to the alignment.
+    ms_data_and_timestamps = cell(ms_util.ms_data_from_chunks(path_to_raw_recording));
+    ms_v = double(ms_data_and_timestamps{1});
+    gka_input = py.dict(pyargs('world', char(path_to_raw_recording), ...
+        'ms', ms_data_and_timestamps{2}));
 
-    % Now we do two loops. We do one from the anchorpoint to the 
-    % start and one from the anchorpoint until the end to fill in these timestamps 
+    % Extract the mapper timestamp column by name, preserving integer units.
+    mapped_table = pandas.read_csv(char(path_to_gka_world_timestamps_neon_time));
+    mapped_timestamps = mapped_table.get('timestamp [ns]').to_numpy();
+    mapper_input = py.dict;
+    mapper_input{'alternative_camera_timestamps.csv'} = mapped_timestamps;
 
-    % First, let's go backwards towards the start of the array
-    for ii = ms_anchorpoint_idx - 1 : -1 : 1
-        current_timestamp_gka_time = ms_timestamps_gka_time(ii);
-        next_timestamp_gka_time = ms_timestamps_gka_time(ii + 1);
-        next_timestamp_neon_time = ms_t(ii + 1);
+    % Pass each Neon timestamp vector separately, including both blink ends.
+    raw_input = py.dict;
+    raw_input{'imu.csv'} = numpy.array(IMUdata.timestamp_ns_).reshape(int32(-1));
+    raw_input{'3d_eye_states.csv'} = numpy.array(eyeStateData.timestamp_ns_).reshape(int32(-1));
+    raw_input{'gaze.csv'} = numpy.array(gazeData.timestamp_ns_).reshape(int32(-1));
+    raw_input{'blinks.csv'} = numpy.array(blinkData.startTimestamp_ns_).reshape(int32(-1));
+    raw_input{'blink_end_timestamps'} = numpy.array(blinkData.endTimestamp_ns_).reshape(int32(-1));
+    neon_input = py.dict(pyargs('raw', raw_input, ...
+        'egocentric_video_mapper_results', mapper_input));
 
-        % Find the time delta between these two poinst 
-        time_delta = next_timestamp_gka_time - current_timestamp_gka_time; 
+    aligned = alignment_util.align_timestamps(gka_input, neon_input);
+    gka_aligned = aligned{'gka'};
+    neon_aligned = aligned{'neon'};
+    raw_aligned = neon_aligned{'raw'};
 
-        % Save the updated timestamp 
-        ms_t(ii) = next_timestamp_neon_time - time_delta; 
-    end 
+    % The Python function returns GKA seconds. Convert units only so the
+    % existing MATLAB processing and blink masks can continue using nanoseconds.
+    world_t = int64(double(gka_aligned{'world'}) * 1e9);
+    world_t = world_t(:);
+    ms_t = int64(double(gka_aligned{'ms'}) * 1e9);
+    ms_t = ms_t(:);
 
-
-    % Next, we will do a loop from the anchorpoint until the end of the array 
-    for ii = ms_anchorpoint_idx + 1 : numel(ms_t)
-        current_timestamp_gka_time = ms_timestamps_gka_time(ii);
-        previous_timestamp_gka_time = ms_timestamps_gka_time(ii - 1); 
-        previous_timestamp_neon_time = ms_t(ii - 1); 
-
-        % Find the time delta between these points 
-        time_delta = current_timestamp_gka_time - previous_timestamp_gka_time; 
-
-        % Save the updated timestamp 
-        ms_t(ii) = previous_timestamp_neon_time + time_delta; 
-    end 
-
-    % Return the converted values 
-    world_t = gka_world_timestamps_neon_time;
-    ms_v = ms_data; 
-
-    return ; 
-
-end 
+    values = int64(double(raw_aligned{'imu.csv'}) * 1e9);
+    IMUdata.timestamp_ns_ = values(:);
+    values = int64(double(raw_aligned{'3d_eye_states.csv'}) * 1e9);
+    eyeStateData.timestamp_ns_ = values(:);
+    values = int64(double(raw_aligned{'gaze.csv'}) * 1e9);
+    gazeData.timestamp_ns_ = values(:);
+    values = int64(double(raw_aligned{'blinks.csv'}) * 1e9);
+    blinkData.startTimestamp_ns_ = values(:);
+    values = int64(double(raw_aligned{'blink_end_timestamps'}) * 1e9);
+    blinkData.endTimestamp_ns_ = values(:);
+end
 
 
 % Local function to do loading in of the needed .csv files 

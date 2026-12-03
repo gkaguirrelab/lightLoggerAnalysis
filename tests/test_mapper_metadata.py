@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 from typing import Any, Literal, TextIO, cast
 
-SOURCE: Path = Path(__file__).resolve().parents[1] / 'code/applyVirtualFoveation/pythonCode'
+SOURCE: Path = Path(__file__).resolve().parents[1] / 'code/alignSensors/pythonCode'
 sys.path.insert(0, str(SOURCE))
 from mapper_metadata import (
     MapperMetadata, ParsedMapperMetadata, capture_mapper_output, parse_mapper_output,
@@ -58,7 +58,7 @@ class MapperMetadataTests(unittest.TestCase):
 
     def test_wrapper_writes_pickle(self) -> None:
         # Load only the wrapper and Args to avoid unrelated scientific imports.
-        tree: ast.Module = ast.parse((SOURCE / 'virtual_foveation.py').read_text())
+        tree: ast.Module = ast.parse((SOURCE / 'align_sensors.py').read_text())
         tree.body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                      and node.name in ('Args', 'run_egocentric_video_mapper')]
         # Typed stubs exercise the wrapper without running video conversion.
@@ -78,7 +78,7 @@ class MapperMetadataTests(unittest.TestCase):
                          capture_mapper_output=capture_mapper_output,
                          parse_mapper_output=parse_mapper_output,
                          convert_avi_to_mp4=convert_video)
-        exec(compile(tree, str(SOURCE / 'virtual_foveation.py'), 'exec'), namespace)
+        exec(compile(tree, str(SOURCE / 'align_sensors.py'), 'exec'), namespace)
         modules: dict[str, types.ModuleType] = {name: types.ModuleType(name) for name in (
             'pupil_labs', 'pupil_labs.egocentric_video_mapper',
             'pupil_labs.egocentric_video_mapper.__main__',
