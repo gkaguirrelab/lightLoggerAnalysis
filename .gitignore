@@ -1,13 +1,19 @@
 analysis_env
 .DS_Store
 *.asv
+# Python bytecode, tool caches, and local build metadata.
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
 *scratch*
 API-tokens/
-/code/library/matlabIO/python_libraries/__pycache__/video_io.cpython-311.pyc
 *.mp4
 code/analyzePupilData/*_timeseriesData/
 
