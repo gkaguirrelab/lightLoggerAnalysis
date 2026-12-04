@@ -426,8 +426,8 @@ def extract_frames_from_video(video_path: str,
                             ) -> np.ndarray:
     """Extract specific frames from a video by their indices.
 
-    Seeks to each requested frame index and reads it, converting to
-    grayscale or RGB as specified.
+    Reads consecutive indices sequentially and seeks across gaps, converting
+    each frame to grayscale or RGB as specified.
 
     Args:
         video_path: Path to the video file.
@@ -465,10 +465,13 @@ def extract_frames_from_video(video_path: str,
             leave=False,
         )
 
-    extracted_frame_count: int = 0 
+    extracted_frame_count: int = 0
+    next_frame_idx: int = 0
     for extracted_frame_idx, frame_idx in extracted_frame_iterator:
-        # Jump the the target frame in the stream
-        video_stream.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        # After a successful read the stream is already positioned at the next frame.
+        if frame_idx != next_frame_idx:
+            video_stream.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        next_frame_idx = frame_idx + 1
 
         # Attempt to read in a video 
         # from the stream 

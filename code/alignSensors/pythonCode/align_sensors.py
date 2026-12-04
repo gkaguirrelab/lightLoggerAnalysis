@@ -234,7 +234,7 @@ def _interpolate_timestamps(
         target: Corresponding target times, one per source sample.
 
     Returns:
-        One-dimensional array of sample times on the target clock.
+        Array of sample times on the target clock, with the same shape as the input.
 
     Notes:
         Samples inside the paired interval use linear interpolation. Samples
@@ -267,7 +267,7 @@ def align_timestamps(
             pointing to a raw recording-number directory or a one-dimensional
             NumPy array of timestamps in seconds. ms may also be None.
         neon: Dictionary with raw and egocentric_video_mapper_results keys.
-            Each contains a dictionary keyed by CSV filename, including .csv.
+            Each contains a dictionary keyed by the filename stem, such as "gaze" for gaze.csv.
             Values are directory strings or Paths containing those exports, or
             one-dimensional NumPy arrays of timestamps in Neon nanoseconds.
             blinks.csv also accepts an (N, 2) array of start/end timestamps.
@@ -302,9 +302,9 @@ def align_timestamps(
         blinks.csv loads start timestamp [ns] and end timestamp [ns]; other
         CSVs load timestamp [ns]. Array inputs contain only those timestamps.
         All returned timestamps are absolute GKA seconds. The raw dictionary
-        may be empty; supply only the Neon streams needed by the caller.
-        Mapper results must include alternative_camera_timestamps.csv.
-        Other entries in either dictionary are optional named timestamp streams.
+        requires 3d_eye_states, gaze, blinks, and world_timestamps. Mapper results
+        require alternative_camera_timestamps and alternative_camera_gaze.
+        Both groups accept additional named timestamp streams.
         CSVs may be nested beneath their supplied directories. Array inputs
         must not contain a header row. World timestamp arrays must include missing-frame entries,
         as inserted by world_timestamps_from_chunks for directory inputs.
@@ -401,10 +401,10 @@ def align_timestamps(
     filenames: tuple[str, ...]
     required_neon_files: dict[str, tuple[str, ...]] = {
         "raw": (
-            "3d_eye_states.csv", "gaze.csv", "blinks.csv", "world_timestamps.csv",
+            "3d_eye_states", "gaze", "blinks", "world_timestamps",
         ),
         "egocentric_video_mapper_results": (
-            "alternative_camera_timestamps.csv", "alternative_camera_gaze.csv",
+            "alternative_camera_timestamps", "alternative_camera_gaze",
         ),
     }
     for group, filenames in required_neon_files.items():
@@ -428,7 +428,7 @@ def align_timestamps(
             # for blink start/end pairs which can have two columns
             if(isinstance(csv_input, np.ndarray)):
                 if(csv_input.ndim != 1 and not (
-                    filename == "blinks.csv" and csv_input.ndim == 2 and csv_input.shape[1] == 2
+                    filename == "blinks" and csv_input.ndim == 2 and csv_input.shape[1] == 2
                 )):
                     raise ValueError(f"neon[{group!r}][{filename!r}] must be 1D, or (N, 2) for blink start/end pairs.")
 
@@ -455,13 +455,13 @@ def align_timestamps(
                     raise NotADirectoryError(f"Neon CSV path must be a directory: {csv_directory}")
 
                 # There should only be one matching export beneath this directory
-                matches: list[Path] = [path for path in csv_directory.rglob(filename) if path.is_file()]
+                matches: list[Path] = [path for path in csv_directory.rglob(f"{filename}.csv") if path.is_file()]
 
                 if(len(matches) != 1):
                     raise ValueError(f"Expected one {filename} beneath {csv_directory}; found {len(matches)}.")
 
                 # Read in the CSV and convert to numpy
-                cols_to_use: list[str] = ["timestamp [ns]"] if filename != "blinks.csv" else ["start timestamp [ns]", "end timestamp [ns]"]
+                cols_to_use: list[str] = ["timestamp [ns]"] if filename != "blinks" else ["start timestamp [ns]", "end timestamp [ns]"]
                 csv_table: pd.DataFrame = pd.read_csv(matches[0], usecols=cols_to_use, dtype=np.int64)
                 timestamps = csv_table[cols_to_use].to_numpy()
 
@@ -481,12 +481,12 @@ def align_timestamps(
                 raise ValueError(f"{filename} timestamps must be strictly increasing.")
 
             # Each blink should end at or after its starting timestamp
-            if(filename == "blinks.csv" and timestamps.ndim == 2):
+            if(filename == "blinks" and timestamps.ndim == 2):
                 if(np.any(timestamps[:, 1] < timestamps[:, 0])):
                     raise ValueError("Blink end timestamps must not precede their starts.")
 
             # The two world vectors must describe the same video frames
-            if(filename == "alternative_camera_timestamps.csv"):
+            if(filename == "alternative_camera_timestamps"):
                 if(len(timestamps) != len(gka_data["world"])):
                     raise ValueError("GKA world and mapped world timestamps must have the same number of frames.")
 
@@ -501,7 +501,7 @@ def align_timestamps(
     # the GKA and Neon clocks
     world_timestamps_gka_s: np.ndarray = gka_data["world"]
     ms_timestamps_gka_s: np.ndarray | None = gka_data["ms"]
-    world_timestamps_neon_ns: np.ndarray = neon_data["egocentric_video_mapper_results"]["alternative_camera_timestamps.csv"]
+    world_timestamps_neon_ns: np.ndarray = neon_data["egocentric_video_mapper_results"]["alternative_camera_timestamps"]
 
     # Subtract the first timestamp on each clock so interpolation uses small
     # relative times. Subtract Neon nanoseconds before converting to seconds
@@ -527,10 +527,13 @@ def align_timestamps(
             # of the original nanosecond timestamps
             elapsed_s: np.ndarray = (timestamps - first_world_timestamp_neon_ns) / 1e9
             
-            # Interpolate both blink columns, then restore the original shape
-            timestamps = _interpolate_timestamps(elapsed_s.flatten(), world_elapsed_neon_s, world_elapsed_gka_s)
-            timestamps = timestamps.reshape(elapsed_s.shape)
-            
+            # Interpolate each timestamp and keep the original CSV row shape,
+            # including the two columns for blink start and end times.
+            converted: np.ndarray = _interpolate_timestamps(elapsed_s, world_elapsed_neon_s, world_elapsed_gka_s)
+            if converted.shape != timestamps.shape:
+                raise ValueError(f"Aligned timestamps must match the source rows for {filename}.csv")
+            timestamps = converted
+
             neon_data[group][filename] = first_world_timestamp_gka_s + timestamps
 
     # Return the loaded inputs using the same sensor and CSV names

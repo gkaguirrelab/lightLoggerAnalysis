@@ -593,7 +593,7 @@ def clean_eye_data(
     ap_return_tol_mm: float = 0.75,
     smoothing_samples: int = 3,
     plot_output_path: str | pathlib.Path | None = None,
-) -> tuple[np.ndarray, dict[str, object]]:
+) -> tuple[pd.DataFrame, dict[str, object]]:
     """Clean eye and gaze measurements and put them on the same timeline.
 
     Estimate eye measurements at each gaze sample time where the recordings
@@ -731,12 +731,11 @@ def clean_eye_data(
             plot. Saving is independent of verbose.
 
     Returns:
-        A tuple of the (N, 6) cleaned array and a dictionary of the
-        settings used. Array columns are elapsed seconds, pupil diameter,
-        average eyelid opening, left-minus-right eyelid opening, gaze x, and gaze y.
-        Pupil size and eyelid opening remain in millimeters and gaze in pixels; missing
-        values
-        remain NaN. Time zero is the first retained gaze sample.
+        The cleaned DataFrame and a dictionary of the settings used. The first
+        two columns are elapsed time in seconds and the original Neon gaze
+        timestamp in int64 nanoseconds. Time zero is the first retained gaze
+        sample. The remaining columns contain pupil diameter, average eyelid
+        opening, left-minus-right eyelid opening (mm), and gaze x and y (px).
 
     Raises:
         ValueError: Invalid window sizes, negative padding or gaps, invalid or
@@ -864,7 +863,7 @@ def clean_eye_data(
 
     gaze_dataframe: pd.DataFrame = pd.read_csv(
         pathlib.Path(processing_neon_path) / "alternative_camera_gaze.csv",
-        usecols=list(gaze_columns), float_precision="round_trip",
+        usecols=list(gaze_columns), dtype={"timestamp [ns]": np.int64}, float_precision="round_trip",
     )
 
 
@@ -1333,8 +1332,20 @@ def clean_eye_data(
     }
 
 
-    # Prepend elapsed time and return the settings that produced these signals.
-    return np.column_stack((relative_timestamps_s, smoothed_final_data)), metadata
+    # Keep the original Neon timestamp for each gaze sample retained by the cleaner.
+    retained_gaze_ns: np.ndarray = gaze_dataframe.loc[valid_gaze_timestamp_mask, "timestamp [ns]"].to_numpy()
+
+    cleaned_data: pd.DataFrame = pd.DataFrame({
+        "time [s]": relative_timestamps_s,
+        "timestamp [ns]": retained_gaze_ns,
+        "pupil diameter [mm]": smoothed_final_data[:, 0],
+        "eyelid aperture [mm]": smoothed_final_data[:, 1],
+        "eyelid aperture difference [mm]": smoothed_final_data[:, 2],
+        "gaze x [px]": smoothed_final_data[:, 3],
+        "gaze y [px]": smoothed_final_data[:, 4],
+    })
+
+    return cleaned_data, metadata
 
 
 def _plot_summary(
@@ -1744,11 +1755,8 @@ def main() -> None:
             return
 
         root.withdraw()
-        cleaned_data: np.ndarray
-        metadata: dict[str, object]
 
-        # Run cleaning and separate the numerical output from its settings.
-        cleaned_data, metadata = clean_eye_data(
+        cleaned_data, _ = clean_eye_data(
             raw_path.get(),
             mapped_path.get(),
             verbose=True,
@@ -1758,21 +1766,10 @@ def main() -> None:
                 else None
             ),
         )
-        if output_path.get():
-            output_columns: tuple[str, ...] = (
-                "time [s]",
-                "pupil diameter [mm]",
-                "eyelid aperture [mm]",
-                "eyelid aperture difference [mm]",
-                "gaze x [px]",
-                "gaze y [px]",
-            )
 
-            # Label the cleaned array columns before writing the optional CSV.
-            cleaned_df: pd.DataFrame = pd.DataFrame(
-                cleaned_data, columns=output_columns
-            )
-            cleaned_df.to_csv(output_path.get(), index=False)
+        if output_path.get():
+            cleaned_data.to_csv(output_path.get(), index=False)
+
     except Exception as error:
         messagebox.showerror("Eye tracking", str(error), parent=root)
         return

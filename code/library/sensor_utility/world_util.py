@@ -4044,9 +4044,11 @@ def world_metadata_from_chunks(recording_source: str | dict[str, np.ndarray | fl
                 raise ValueError("HDF5 data/frames must contain at least one frame.")
 
             # Load the timestamp and camera settings columns in their expected order.
+            analog_gain_key = "analogGain" if "agcSettings/analogGain" in dataset_pointer else "Again"
+            digital_gain_key = "digitalGain" if "agcSettings/digitalGain" in dataset_pointer else "Dgain"
             columns: list[np.ndarray] = [
                 dataset_pointer[f"agcSettings/{name}"][:]
-                for name in ("timestamps", "Again", "Dgain", "exposure")
+                for name in ("timestamps", analog_gain_key, digital_gain_key, "exposure")
             ]
 
             # Each metadata column must have one entry per recorded frame.
