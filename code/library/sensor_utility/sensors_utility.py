@@ -175,7 +175,7 @@ def _process_raw_world_helper(
     recording_metadata: dict,
     files: list[tuple[str | Path, str | Path]],
     world_filepath: str | Path,
-    gaze_angles_xy: np.ndarray,
+    gaze_xy_px: np.ndarray,
     age: int | None = None,
     chunk_range: tuple[int | None, int | None] = (0, None),
     overwrite_existing: bool = False,
@@ -191,7 +191,7 @@ def _process_raw_world_helper(
         files: Pairs of string or Path filenames. Ordered (metadata .npy path, frame-buffer .npy path) pairs.
         world_filepath: Destination HDF5 filename for the processed world recording. Parent directories are created.
         age: Optional participant age forwarded to the transformation, currently unused.
-        gaze_angles_xy: One row of one-based camera pixel X/Y coordinates per world frame
+        gaze_xy_px: One row of one-based camera pixel X/Y coordinates per world frame
             in the full recording, in chunk and frame order.
         chunk_range: Zero-based (start, stop) chunk indices; stop is exclusive.
             None means the beginning/end. The range must cover all world chunks.
@@ -258,7 +258,7 @@ def _process_raw_world_helper(
     total_frames: int = sum(len(np.load(path, mmap_mode="r")) for _, path in files)
 
     # Each world frame in the full recording needs its own X/Y gaze pair.
-    gaze: np.ndarray = np.asarray(gaze_angles_xy, dtype=float)
+    gaze: np.ndarray = np.asarray(gaze_xy_px, dtype=float)
     if gaze.shape != (total_frames, 2):
         raise ValueError(
             f"Expected gaze shape {(total_frames, 2)} for the full world recording, got {gaze.shape}."
@@ -528,6 +528,9 @@ def _process_raw_ms_helper(
     base_alpha: float = ms_util.MS_JOINT_BASE_ALPHA,
     reference_intensity: float = ms_util.MS_JOINT_REFERENCE_INTENSITY,
     beta: float = ms_util.MS_JOINT_BETA,
+    solver_tolerance: float = ms_util.MS_JOINT_SOLVER_TOLERANCE,
+    solver_max_iterations: int = ms_util.MS_JOINT_SOLVER_MAX_ITERATIONS,
+    wavelength_range_nm: tuple[float, float] = ms_util.MS_JOINT_WAVELENGTH_RANGE_NM,
 ) -> None:
     """Fit joint MS/camera spectra and append chunks to one native HDF5 file.
 
@@ -549,6 +552,9 @@ def _process_raw_ms_helper(
         base_alpha: Joint-fit smoothness strength; defaults to the MATLAB model setting.
         reference_intensity: Reference intensity used to scale smoothness.
         beta: Joint-fit shrinkage strength; defaults to the MATLAB model setting.
+        solver_tolerance: Convergence tolerance for the joint fit.
+        solver_max_iterations: Maximum solver iterations per reading.
+        wavelength_range_nm: Exclusive fit limits in nanometers.
         world_files: Pairs of string or Path filenames. Raw world metadata/data pairs required for camera alignment.
 
     Returns:
@@ -842,7 +848,7 @@ def _process_raw_ms_helper(
 
                 # Preserve missing windows as NaN without averaging an empty slice.
                 rgb: np.ndarray = np.full((len(timestamps), 3), np.nan, dtype=float)
-                for reading_index in np.flatnonzero(has_world_frames):
+                for reading_index in np.where(has_world_frames)[0]:
                     first, stop = world_frame_index_bounds[reading_index]
                     rgb[reading_index] = average_frames[first:stop].mean(axis=0)
 
@@ -865,6 +871,8 @@ def _process_raw_ms_helper(
                     ) = ms_util.estimate_joint_radiance_spectrum(
                         reading_buffer[has_world_frames], rgb[has_world_frames],
                         base_alpha=base_alpha, reference_intensity=reference_intensity, beta=beta,
+                        solver_tolerance=solver_tolerance, solver_max_iterations=solver_max_iterations,
+                        wavelength_range_nm=wavelength_range_nm,
                     )
                     radiance[has_world_frames] = fitted_radiance
                     illuminance_lux[has_world_frames] = fitted_lux
@@ -887,8 +895,9 @@ def _process_raw_ms_helper(
                     "base_alpha": base_alpha,
                     "reference_intensity": reference_intensity,
                     "beta": beta,
-                    "solver_tolerance": ms_util.MS_JOINT_SOLVER_TOLERANCE,
-                    "solver_max_iterations": ms_util.MS_JOINT_SOLVER_MAX_ITERATIONS,
+                    "solver_tolerance": solver_tolerance,
+                    "solver_max_iterations": solver_max_iterations,
+                    "wavelength_range_nm": wavelength_range_nm,
                     "minispect_radiance_weights": ms_util.MS_RADIANCE_WEIGHTS[:ms_util.MS_JOINT_CHANNEL_COUNT],
                 }
 
@@ -998,7 +1007,7 @@ def process_raw_recording(
     path_to_raw: str | Path,
     output_path: str | Path,
     age: int,
-    gaze_angles_xy: np.ndarray,
+    gaze_xy_px: np.ndarray,
     overwrite_existing: bool = False,
     verbose: bool = False,
     chunk_ranges: dict[Literal["W", "M"], tuple[int | None]] = {sensor_name: (0, None) for sensor_name in "WM"},
@@ -1023,7 +1032,7 @@ def process_raw_recording(
             WORLD_DEMOSAIC_WORKERS (16). Set both counts to 1 for serial execution.
 
         age: Required participant age forwarded to world reconstruction.
-        gaze_angles_xy: One row of one-based camera pixel X/Y coordinates per world frame
+        gaze_xy_px: One row of one-based camera pixel X/Y coordinates per world frame
             in the full recording, in chunk and frame order.
 
     Returns:
@@ -1077,7 +1086,7 @@ def process_raw_recording(
     _process_raw_world_helper(
         recording_metadata,
         files=files_by_sensor["W"], world_filepath=world_filepath,
-        age=age, gaze_angles_xy=gaze_angles_xy, chunk_range=chunk_ranges["W"],
+        age=age, gaze_xy_px=gaze_xy_px, chunk_range=chunk_ranges["W"],
         overwrite_existing=overwrite_existing, verbose=verbose,
         n_workers=n_workers, demosaic_n_workers=demosaic_n_workers,
     )

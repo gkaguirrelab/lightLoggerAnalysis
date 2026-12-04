@@ -77,7 +77,7 @@ import local_llm_util
 def process_subjects(
     subjects_and_activities_to_process: dict[int, set[str]] | None=None,
     subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
-    overwrite_existing: bool=False,
+    overwrite_existing: dict[str, bool] | None=None,
     verbose: bool=True,
     *,
     raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
@@ -98,7 +98,11 @@ def process_subjects(
             sets. None selects all subjects and activities from the spreadsheets.
         subjects_and_activities_to_skip: Subject/activity pairs to exclude.
             Skip pairs take precedence; neither input dictionary is modified.
-        overwrite_existing: Replace existing outputs in every stage when True.
+        overwrite_existing: Per-stage overwrite flags keyed by function name:
+            generate_world_videos, generate_egocentric_mapper_results,
+            clean_eye_data, run_transformation_pipeline, and populate_FLIC_data.
+            Missing keys and False values preserve existing outputs for that
+            stage. None defaults to False for every stage.
         verbose: Show a subject tqdm loop, stage progress, and eye-cleaning plots.
             The pipeline saves the comparison PDF for collection even in quiet runs.
         raw_dir: Directory containing the already acquired raw recordings.
@@ -122,6 +126,10 @@ def process_subjects(
     final transformation retains its world and joint MS processing. Set both
     worker counts to 1 for serial transformation.
     """
+    # Default to preserving existing outputs for every stage.
+    if(overwrite_existing is None):
+        overwrite_existing = {}
+
     # First, resolve the requested subjects and activities for the entire pipeline.
     selected_subjects_and_activities: dict[int, set[str]] = _get_desired_subjects_and_activities(
         subjects_and_activities_to_process, subjects_and_activities_to_skip
@@ -148,7 +156,7 @@ def process_subjects(
             src_dir=raw_dir,
             dst_dir=processing_dir,
             subjects_and_activities_to_process=subject_and_activities,
-            overwrite_existing=overwrite_existing,
+            overwrite_existing=overwrite_existing.get("generate_world_videos", False),
             verbose=verbose,
             apply_digital_gain=True,
             apply_color_weights=False,
@@ -165,7 +173,7 @@ def process_subjects(
             src_dir=raw_dir,
             dst_dir=processing_dir,
             subjects_and_activities_to_process=subject_and_activities,
-            overwrite_existing=overwrite_existing,
+            overwrite_existing=overwrite_existing.get("generate_egocentric_mapper_results", False),
             verbose=verbose,
         )
 
@@ -174,7 +182,7 @@ def process_subjects(
             src_dir=raw_dir,
             dst_dir=processing_dir,
             subjects_and_activities_to_process=subject_and_activities,
-            overwrite_existing=overwrite_existing,
+            overwrite_existing=overwrite_existing.get("clean_eye_data", False),
             verbose=verbose,
             save_comparison_plot=True,
         )
@@ -184,7 +192,7 @@ def process_subjects(
             src_dir=raw_dir,
             dst_dir=processing_dir,
             subjects_and_activities_to_process=subject_and_activities,
-            overwrite_existing=overwrite_existing,
+            overwrite_existing=overwrite_existing.get("run_transformation_pipeline", False),
             verbose=verbose,
             n_workers=n_workers,
             demosaic_n_workers=demosaic_n_workers,
@@ -198,7 +206,7 @@ def process_subjects(
             processing_dir_path=processing_dir,
             data_dir_path=data_dir,
             subjects_and_activities_to_process=subject_and_activities,
-            overwrite_existing=overwrite_existing,
+            overwrite_existing=overwrite_existing.get("populate_FLIC_data", False),
             verbose=verbose,
         )
 
@@ -1215,7 +1223,7 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                 raw_neon_dir = os.path.join(
                     activity_path, "Neon", recording_number, "timeseries_and_video_export",
                 )
-                gaze_angles_xy = _align_gaze_to_raw_world_frames(
+                gaze_xy_px = _align_gaze_to_raw_world_frames(
                     world_recording_in, mapper_dir, raw_neon_dir,
                 )
 
@@ -1224,7 +1232,7 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                     path_to_raw=world_recording_in,
                     output_path=recording_output_path,
                     age=subject_age,
-                    gaze_angles_xy=gaze_angles_xy,
+                    gaze_xy_px=gaze_xy_px,
                     overwrite_existing=overwrite_existing,
                     verbose=verbose,
                     n_workers=n_workers,

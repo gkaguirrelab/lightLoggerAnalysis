@@ -117,14 +117,13 @@ def _import_fielding_functions() -> dict[tuple[int, int], np.ndarray]:
     return fielding_functions
 
 
-def generate_RGB_mask(original_frame: np.ndarray, marker: Literal["str", "num"]="str", visualize_results: bool=False) -> tuple[np.ndarray, object] | np.ndarray:
+def generate_RGB_mask(
+    original_frame: np.ndarray,
+    marker: Literal["str", "num"] = "str",
+    visualize_results: bool = False,
+    bayer_pattern: str = "BGGR",
+) -> tuple[np.ndarray, object] | np.ndarray:
     """Build a Bayer-pattern lookup mask for the frame geometry.
-
-    The world camera is modeled here as blue on even/even coordinates, red
-    on odd/odd coordinates, and green on the mixed-parity sites. This
-    helper converts that parity rule into a reusable 2-D mask so later code
-    can select raw Bayer samples by color without recomputing the coordinate
-    sets.
 
     Args:
         original_frame: Example frame whose first two dimensions define the
@@ -135,28 +134,26 @@ def generate_RGB_mask(original_frame: np.ndarray, marker: Literal["str", "num"]=
         visualize_results: When ``True``, render a colorized depiction of
             the Bayer layout and return it alongside the mask.
 
+        bayer_pattern: Channel order of the repeating two-by-two tile, read row by row.
+
     Returns:
         A 2-D mask array, or ``(mask, figure)`` when visualization is
         requested.
     """
-    # Only the frame shape is needed. A BGGR tile repeats every two rows
-    # and columns, so slices fill the entire mask without coordinate lists.
-    image_shape: tuple[int, int] = original_frame.shape[:2]
-    mask: np.ndarray = np.empty(
-        image_shape, dtype="<U1" if marker == "str" else np.float64
-    )
-    red_marker: str | int = "R" if marker == "str" else 0
-    green_marker: str | int = "G" if marker == "str" else 1
-    blue_marker: str | int = "B" if marker == "str" else 2
-    mask[1::2, 1::2] = red_marker
-    mask[0::2, 1::2] = green_marker
-    mask[1::2, 0::2] = green_marker
-    mask[0::2, 0::2] = blue_marker
+    # Assign each site in the repeating sensor tile its channel label or RGB index.
+    pattern: str = bayer_pattern.upper()
+    if pattern not in ("BGGR", "RGGB", "GRBG", "GBRG"):
+        raise ValueError(f"Unknown Bayer pattern: {bayer_pattern}")
+
+    mask: np.ndarray = np.empty(original_frame.shape[:2], dtype="<U1" if marker == "str" else np.float64)
+    for index, channel in enumerate(pattern):
+        row, col = divmod(index, 2)
+        mask[row::2, col::2] = channel if marker == "str" else "RGB".index(channel)
 
     if(visualize_results is True):
         # Give each Bayer site its display color using the same mask.
-        colored_image: np.ndarray = np.zeros((*image_shape, 3), dtype=np.uint8)
-        for channel_index, channel_marker in enumerate((red_marker, green_marker, blue_marker)):
+        colored_image: np.ndarray = np.zeros((*mask.shape, 3), dtype=np.uint8)
+        for channel_index, channel_marker in enumerate("RGB" if marker == "str" else range(3)):
             colored_image[..., channel_index][mask == channel_marker] = 255
 
         # Show the Bayer layout on a single axis.
@@ -404,14 +401,16 @@ WORLD_RADIOMETRIC_CORRECTION_MAP: np.ndarray = WORLD_RADIOMETRIC_CALIBRATION["ra
 )
 
 
-def generate_bayer_correction_matrix(image_shape: tuple[int, int]) -> np.ndarray:
+def generate_bayer_correction_matrix(image_shape: tuple[int, int], bayer_pattern: str = "BGGR") -> np.ndarray:
     """Assign the calibrated RGB weight to each site in the existing Bayer mask.
 
     Args:
         image_shape: Frame dimensions as ``(rows, cols)``.
 
+        bayer_pattern: Channel order of the repeating sensor tile. Defaults to BGGR.
+
     Returns:
-        A read-only float64 correction map with the requested shape. Its BGGR
+        A read-only float64 correction map with the requested shape. Its Bayer
         layout comes from ``generate_RGB_mask``, keeping one definition of
         which sensor sites measure red, green, and blue.
     """
@@ -419,7 +418,7 @@ def generate_bayer_correction_matrix(image_shape: tuple[int, int]) -> np.ndarray
     frame_shape_template: np.ndarray = np.empty(image_shape, dtype=np.uint8)
     
     # Mark where the RGB pixels are in str format 
-    rgb_mask: np.ndarray = generate_RGB_mask(frame_shape_template, marker="str")
+    rgb_mask: np.ndarray = generate_RGB_mask(frame_shape_template, marker="str", bayer_pattern=bayer_pattern)
 
     # Allocate a correction matrix that will store the associated weight 
     # for each of the pixels 
@@ -871,6 +870,7 @@ def calculate_world_saturation_threshold(
 
     # Compute the largest representable raw sensor count from its bit depth.
     sensor_max: float = float(2**original_bit_depth - 1)
+
     # Subtract the dark offset to obtain the usable sensor range.
     smax: float = sensor_max - float(dark_noise)
     if smax <= 0:
@@ -881,6 +881,7 @@ def calculate_world_saturation_threshold(
 
     # Rearrange the inverse-response derivative to solve for its count threshold.
     exponent_ratio: float = clipping_exponent / (clipping_exponent + 1)
+
     # Evaluate the largest dark-subtracted signal with a trusted inverse slope.
     threshold_above_dark: float = smax * (
         1 - max_allowed_derivative ** (-exponent_ratio)
@@ -954,14 +955,17 @@ def linearize_camera_responsivity(
             f"a single frame with shape (rows, cols). Got shape "
             f"{image_or_video.shape}."
         )
+
         # Reserve the original image only when a comparison plot is requested.
         unmodified_image_or_video = image_or_video.copy()
 
     # First, let's find the max sensor value based on the bit depth
     # and also correct this for the dark noise observed in the signal
     max_sensor_value: float = float(2**original_bit_depth - 1)
+
     # Normalize the calibrated dark offset to a scalar for subtraction.
     dark_signal: float = float(dark_noise)
+
     # Subtract the dark offset to obtain the usable sensor range.
     smax: float = max_sensor_value - dark_signal
 
@@ -980,6 +984,7 @@ def linearize_camera_responsivity(
         clipping_exponent=clipping_exponent,
         max_allowed_derivative=max_allowed_derivative,
     )
+
     # Identify unreliable samples before dark subtraction changes their counts.
     saturation_mask: np.ndarray = image_or_video >= saturation_threshold
 
@@ -1002,6 +1007,7 @@ def linearize_camera_responsivity(
     if visualize_results is True:
         fig: plt.Figure
         axes: np.ndarray
+
         # Create aligned before/after panels for visual inspection of this stage.
         fig, axes = plt.subplots(1, 2, figsize=(12, 4))
         fig.suptitle(
@@ -1077,26 +1083,32 @@ def _scattered_interpolant(
     """
     rows: int
     cols: int
+
     # Separate the spatial dimensions for coordinate generation and reshaping.
     rows, cols = image_shape
 
     # MATLAB queries every pixel via [X, Y] = meshgrid(1:W, 1:H).
     query_x: np.ndarray
     query_y: np.ndarray
+
     # Build one-based column and row positions for every output pixel.
     query_x, query_y = np.meshgrid(
         np.arange(1, cols + 1, dtype=np.float64),
         np.arange(1, rows + 1, dtype=np.float64),
     )
+
     # Flatten horizontal query coordinates to match the interpolation result order.
     query_x = query_x.ravel()
+
     # Flatten vertical query coordinates in the same order as horizontal coordinates.
     query_y = query_y.ravel()
 
     # Normalize measured column positions to floating point for triangulation.
     sample_x = np.asarray(sample_x, dtype=np.float64)
+
     # Normalize measured row positions to the same coordinate precision.
     sample_y = np.asarray(sample_y, dtype=np.float64)
+
     # Normalize channel samples to double precision for interpolation.
     sample_values = np.asarray(sample_values, dtype=np.float64)
 
@@ -1109,6 +1121,7 @@ def _scattered_interpolant(
     sheared_samples: np.ndarray = np.column_stack(
         (sample_x, sample_y + WORLD_TRIANGULATION_SHEAR * sample_x)
     )
+
     # Prepare output coordinates for the same shear applied to sample positions.
     sheared_queries: np.ndarray = np.column_stack(
         (query_x, query_y + WORLD_TRIANGULATION_SHEAR * query_x)
@@ -1133,6 +1146,7 @@ def _scattered_interpolant(
     if np.any(outside_hull):
         # Index the original sample coordinates for nearest-neighbor queries.
         tree: cKDTree = cKDTree(np.column_stack((sample_x, sample_y)))
+
         # Select query positions that need nearest-neighbor extrapolation.
         outside_points: np.ndarray = np.column_stack(
             (query_x[outside_hull], query_y[outside_hull])
@@ -1142,21 +1156,27 @@ def _scattered_interpolant(
         # cell-position block first, followed by column, then row. This rank
         # preserves MATLAB's last-sample tie rule regardless of input order.
         sample_rows: np.ndarray = sample_y.astype(np.int64) - 1
+
         # Convert sample columns to zero-based coordinates for Bayer-order ranking.
         sample_cols: np.ndarray = sample_x.astype(np.int64) - 1
+
         # Identify each sample position within the repeating two-by-two Bayer cell.
         cell_blocks: np.ndarray = (sample_rows % 2) * 2 + sample_cols % 2
+
         # Rank samples by Bayer position, column, and row to reproduce MATLAB ties.
         matlab_rank: np.ndarray = (
             cell_blocks * (rows * cols) + sample_cols * rows + sample_rows
         )
         nearest_distance: np.ndarray
+
         # Measure the shortest distance from each exterior pixel to a sample.
         nearest_distance, _ = tree.query(outside_points)
+
         # Gather all samples within numerical tolerance of the nearest distance.
         tied_samples: list[list[int]] = tree.query_ball_point(
             outside_points, nearest_distance * (1 + 1e-9) + 1e-12
         )
+
         # Fill exterior queries with the nearest sample selected by MATLAB rank.
         interpolated[outside_hull] = sample_values[
             [tied[np.argmax(matlab_rank[tied])] for tied in tied_samples]
@@ -1236,6 +1256,7 @@ def _impute_pixel_values_single(
     """
     rows: int
     cols: int
+
     # Separate the spatial dimensions for coordinate generation and reshaping.
     rows, cols = radiance_map.shape
 
@@ -1254,7 +1275,7 @@ def _impute_pixel_values_single(
         )
     elif np.shares_memory(dst, radiance_map):
         raise ValueError("Imputation destination must not overlap the input frame.")
-    np.copyto(dst, radiance_map, casting="unsafe")
+    dst[:] = radiance_map
 
     # A finite, positive frame has no samples to impute. Skip interpolation
     # and prior fitting, but preserve the function's independent float64 output.
@@ -1272,6 +1293,7 @@ def _impute_pixel_values_single(
     else:
         # Preserve support for other Bayer patterns and frame dimensions.
         cell_positions: tuple[tuple[int, int], ...] = ((0, 0), (0, 1), (1, 0), (1, 1))
+
         # Collect the sensor coordinates belonging to each of the RGB channels.
         bayer_idx = [
             np.array(
@@ -1294,6 +1316,7 @@ def _impute_pixel_values_single(
     for channel in range(3):
         # Extract the measured row positions for the selected color channel.
         channel_rows: np.ndarray = bayer_idx[channel][:, 0]
+
         # Extract the corresponding measured column positions.
         channel_cols: np.ndarray = bayer_idx[channel][:, 1]
 
@@ -1302,18 +1325,22 @@ def _impute_pixel_values_single(
 
         # A ceiling sample is Inf and a floor sample is non-positive.
         inf_mask: np.ndarray = np.isinf(sub_val)
+
         # Identify samples that provide only an upper bound on the true signal.
         floor_mask: np.ndarray = sub_val <= 0
 
         # Neither carries usable information, so blank both out for the fit.
         work_sub: np.ndarray = sub_val.copy()
+
         # Exclude censored measurements while fitting the interpolated channel.
         work_sub[inf_mask | floor_mask] = np.nan
+
         # Keep only observed samples that can contribute to interpolation.
         valid_idx: np.ndarray = ~np.isnan(work_sub)
 
         # MATLAB works in one-based (x=column, y=row) coordinates.
         sub_x: np.ndarray = channel_cols.astype(np.float64) + 1
+
         # Convert measured rows to the one-based coordinates used by MATLAB.
         sub_y: np.ndarray = channel_rows.astype(np.float64) + 1
 
@@ -1327,26 +1354,33 @@ def _impute_pixel_values_single(
         # Restore Inf and 0 at sub-grid locations so the imputation step can
         # find them again after the interpolation has smoothed over them.
         channel_grid: np.ndarray = rgb_map[:, :, channel]
+
         # Restore ceiling markers at their measured sensor positions.
         channel_grid[channel_rows[inf_mask], channel_cols[inf_mask]] = np.inf
+
         # Restore floor markers so later conditioning recognizes missing evidence.
         channel_grid[channel_rows[floor_mask], channel_cols[floor_mask]] = 0.0
+
         # Store this channel plane in the RGB evidence array.
         rgb_map[:, :, channel] = channel_grid
 
     # Extract prior statistics. Only pixels whose three channels are all
     # present and positive describe the scene's colour distribution.
     pixels: np.ndarray = rgb_map.reshape(-1, 3)
+
     # Select pixels whose channels can support the scene-wide prior fit.
     valid_mask: np.ndarray = np.all(np.isfinite(pixels) & (pixels > 0), axis=1)
+
     # A completely dark frame has no positive RGB triples. Match Geoff's
     # fallback by fitting finite triples after lifting non-positive values
     # to a small positive floor, so their logarithms remain defined.
     if not np.any(valid_mask):
         # Fall back to finite triples when no fully positive RGB triples are available.
         valid_mask = np.all(np.isfinite(pixels), axis=1)
+
         # Lift nonpositive fallback samples to a finite value before taking logarithms.
         pixels[pixels <= 0] = 1e-6
+
     # Gather RGB triples eligible for estimating the log-space distribution.
     valid_pixels: np.ndarray = pixels[valid_mask]
     if not valid_pixels.size:
@@ -1354,8 +1388,10 @@ def _impute_pixel_values_single(
 
     # The model is Gaussian in log space, so the prior is fit to log radiance.
     log_valid: np.ndarray = np.log(valid_pixels)
+
     # Estimate the scene mean separately for each log-transformed color channel.
     mu: np.ndarray = np.mean(log_valid, axis=0)
+
     # Estimate cross-channel covariance, or use zeros for a single observation.
     covariance: np.ndarray = (
         np.cov(log_valid, rowvar=False, ddof=1)
@@ -1366,11 +1402,13 @@ def _impute_pixel_values_single(
     # Record how bright a ceiling sample must be, and how dim a floor sample
     # must be, from each channel's observed range.
     s_log: np.ndarray = np.zeros(3, dtype=np.float64)
+
     # Reserve each channel's lower truncation bound in log units.
     f_log: np.ndarray = np.zeros(3, dtype=np.float64)
     for channel in range(3):
         # Inspect the observed range of one interpolated channel.
         channel_values: np.ndarray = pixels[:, channel]
+
         # Keep positive, non-infinite values for this channel's observed bounds.
         valid_c: np.ndarray = channel_values[
             (channel_values > 0) & ~np.isinf(channel_values)
@@ -1378,11 +1416,13 @@ def _impute_pixel_values_single(
         if valid_c.size == 0:
             # Fall back to a fixed range when a channel has no valid sample.
             s_log[channel] = np.log(1.0)
+
             # Record the lower log-space bound for censored floor estimates.
             f_log[channel] = np.log(1e-4)
         else:
             # Record the upper log-space bound for censored ceiling estimates.
             s_log[channel] = np.log(np.max(valid_c))
+
             # Record the lower log-space bound for censored floor estimates.
             f_log[channel] = np.log(max(np.min(valid_c), 1e-6))
 
@@ -1405,14 +1445,15 @@ def _impute_pixel_values_single(
 
         # Restricted to the Bayer positions belonging to this channel.
         bayer_target_mask: np.ndarray = np.zeros((rows, cols), dtype=bool)
+
         # Restrict replacement to the target channel's measured Bayer positions.
         bayer_target_mask[bayer_idx[c_target][:, 0], bayer_idx[c_target][:, 1]] = True
 
         # The pixels this pass will replace. MATLAB walks these in column-major
         # order; each pixel is independent, so the order does not matter.
-        active_impute_indices: np.ndarray = np.argwhere(target_mask & bayer_target_mask)
+        target_rows, target_cols = np.where(target_mask & bayer_target_mask)
 
-        if active_impute_indices.size == 0:
+        if target_rows.size == 0:
             continue
 
         # Within a frame, conditioning depends only on the target color and
@@ -1422,69 +1463,74 @@ def _impute_pixel_values_single(
         other_channels: list[int] = [
             channel for channel in range(3) if channel != c_target
         ]
+
         # Enumerate the possible nonempty sets of surviving color channels.
         known_channel_cases: tuple[tuple[int, ...], ...] = (
             (other_channels[0],),
             (other_channels[1],),
             tuple(other_channels),
         )
+
         # Cache conditional-model coefficients for each surviving-channel combination.
         conditioning: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray, float]] = {}
         for known_channels in known_channel_cases:
             # Convert the surviving channel identifiers into NumPy column indices.
             known_cols: np.ndarray = np.array(known_channels, dtype=np.intp)
+
             # Select prior means for the channels used as evidence.
             mu_k: np.ndarray = mu[known_cols]
+
             # Select the covariance among the surviving evidence channels.
-            s_k: np.ndarray = covariance[np.ix_(known_cols, known_cols)]
+            s_k: np.ndarray = covariance[known_cols][:, known_cols]
+
             # Select covariance between the target channel and its evidence channels.
             s_sk: np.ndarray = covariance[c_target, known_cols]
+
             # Preserve the existing ridge regularization and operation order.
             s_k_inv: np.ndarray = np.linalg.inv(s_k + 1e-6 * np.eye(known_cols.size))
+
             # Compute the linear weights that map evidence deviations to target estimates.
             coefficients: np.ndarray = s_sk @ s_k_inv
+
             # Subtract variance explained by the evidence from the target prior variance.
             conditional_variance: float = float(
                 covariance[c_target, c_target] - coefficients @ s_sk.T
             )
+
             # Clamp residual variance away from zero before taking its square root.
             conditional_std: float = np.sqrt(max(conditional_variance, 1e-8))
+
             # Store the conditional mean weights and spread for reuse across pixels.
             conditioning[known_channels] = (mu_k, coefficients, conditional_std)
+
         # Compute the fallback spread when no other color channel survives.
         prior_std: float = np.sqrt(max(float(covariance[c_target, c_target]), 1e-8))
 
-        # Group target pixels by which of the other two channels survived.
-        # Cases 0, 1, 2, and 3 mean neither, first, second, or both channels.
-        # Every pixel in a group shares the same conditional covariance, so
-        # NumPy can calculate all conditional means in one operation.
-        target_rows: np.ndarray = active_impute_indices[:, 0]
-        # Extract target columns in the same order as target rows.
-        target_cols: np.ndarray = active_impute_indices[:, 1]
-        # Gather the available log-RGB evidence at replacement positions.
+        # Find which other channels have a measurement at each target pixel.
         evidence: np.ndarray = log_fixed_pixels[target_rows, target_cols]
-        # Encode which of the two neighboring color channels remain finite.
-        cases: np.ndarray = np.isfinite(evidence[:, other_channels[0]]).astype(
-            np.uint8
-        ) + 2 * np.isfinite(evidence[:, other_channels[1]])
-        for case in range(4):
-            # Select targets sharing this evidence pattern for vectorized estimation.
-            selected: np.ndarray = cases == case
+        first_available: np.ndarray = np.isfinite(evidence[:, other_channels[0]])
+        second_available: np.ndarray = np.isfinite(evidence[:, other_channels[1]])
+
+        # Pixels with the same available channels share a conditional model.
+        for known in ((), *known_channel_cases):
+            selected: np.ndarray = (
+                (first_available == (other_channels[0] in known))
+                & (second_available == (other_channels[1] in known))
+            )
             if not np.any(selected):
                 continue
+
             # Keep the row coordinates belonging to this evidence group.
             pixel_rows: np.ndarray = target_rows[selected]
+
             # Keep matching column coordinates for the same group.
             pixel_cols: np.ndarray = target_cols[selected]
             conditional_mean: np.ndarray
             conditional_std: float
-            if case:
-                # Decode the evidence bits into the surviving channel identifiers.
-                known: tuple[int, ...] = tuple(
-                    other_channels[i] for i in range(2) if case & (1 << i)
-                )
+            if known:
                 # Reuse the precomputed conditional model for this evidence combination.
                 mu_k, coefficients, conditional_std = conditioning[known]
+
                 # Adjust the target prior mean using the surviving channels' deviations.
                 conditional_mean = (
                     mu[c_target] + (evidence[selected][:, known] - mu_k) @ coefficients
@@ -1492,6 +1538,7 @@ def _impute_pixel_values_single(
             else:
                 # With no usable neighboring color, use the scene-wide prior.
                 conditional_std = prior_std
+
                 # Use the scene-wide mean where no usable neighboring color remains.
                 conditional_mean = np.full(pixel_rows.size, mu[c_target])
 
@@ -1499,14 +1546,19 @@ def _impute_pixel_values_single(
             # a floor sample constrains it below. Apply the corresponding
             # truncated-normal expectation in log space to the whole group.
             ceiling: np.ndarray = np.isinf(radiance_map[pixel_rows, pixel_cols])
+
             # Select the upper or lower observed bound according to the missing-sample type.
             bound: np.ndarray = np.where(ceiling, s_log[c_target], f_log[c_target])
+
             # Express each truncation bound in conditional standard-deviation units.
             z_score: np.ndarray = (bound - conditional_mean) / conditional_std
+
             # Replace undefined standardized bounds with zero to match the reference fallback.
             z_score = np.where(np.isnan(z_score), 0, z_score)
+
             # Compute the Gaussian probability on the allowed side of each bound.
             tail: np.ndarray = np.where(ceiling, 1 - ndtr(z_score), ndtr(z_score))
+
             # Compute the density term needed for the truncated-normal expectation.
             numerator: np.ndarray = (conditional_std / sqrt_two_pi) * np.exp(
                 -z_score * z_score / 2
@@ -1516,12 +1568,14 @@ def _impute_pixel_values_single(
             # those estimates to the bound; compute the ratio only elsewhere.
             adjustment: np.ndarray = np.zeros_like(tail)
             np.divide(numerator, tail, out=adjustment, where=tail >= 1e-15)
+
             # Use the bound for unstable tails and the conditional expectation elsewhere.
             expected_log: np.ndarray = np.where(
                 tail < 1e-15,
                 bound,
                 conditional_mean + np.where(ceiling, adjustment, -adjustment),
             )
+
             # Convert estimated log values back to linear sensor units at target sites.
             raw_fixed[pixel_rows, pixel_cols] = np.exp(expected_log)
 
@@ -1558,6 +1612,7 @@ def _impute_pixel_values_shared_worker(
         frame. It closes its own handle; the parent owns unlinking the
         allocation after all workers finish.
     """
+
     # Attach to the shared allocation created and owned by the parent process.
     shared_memory: SharedMemory = SharedMemory(name=shared_name)
     try:
@@ -1639,6 +1694,7 @@ def impute_pixel_values(
         used 120-frame buffers, not the 3,600-frame demosaicing workload.
         Measurements: tmp/benchmark_imputation_workers.json.
     """
+
     # Input must either be a single image or a buffer of images.
     assert linearized_image_or_buffer.ndim in (2, 3), (
         "Imputation requires a single frame with shape (rows, cols) "
@@ -1654,6 +1710,7 @@ def impute_pixel_values(
             "Imputation visualization only supports a single frame "
             f"with shape (rows, cols). Got shape {linearized_image_or_buffer.shape}."
         )
+
         # Preserve a separate input snapshot for the optional comparison plot.
         unmodified_image_or_buffer = linearized_image_or_buffer.copy()
 
@@ -1675,17 +1732,10 @@ def impute_pixel_values(
 
     # Case 3: a frame buffer with multiple workers requested.
     else:
-        # Step 1: find which frames need imputation.
-        # The comparison produces one True/False value per pixel. np.any over
-        # rows and columns reduces that to one flag per frame. np.flatnonzero
-        # then returns the indices of the flagged frames, such as [0, 3, 7].
-        frames_to_impute: np.ndarray = np.flatnonzero(
-            np.any(
-                ~np.isfinite(linearized_image_or_buffer)
-                | (linearized_image_or_buffer <= 0),
-                axis=(1, 2),
-            )
-        )
+        # Find the frames containing at least one pixel that needs replacement.
+        invalid_pixels: np.ndarray = ~np.isfinite(linearized_image_or_buffer) | (linearized_image_or_buffer <= 0)
+        frames_to_impute: np.ndarray = np.where(np.any(invalid_pixels, axis=(1, 2)))[0]
+        del invalid_pixels
         if not frames_to_impute.size:
             # There are frames in the buffer, but none need any values replaced.
             # Return a copy to keep the output independent of the caller's input.
@@ -1713,7 +1763,7 @@ def impute_pixel_values(
                 # Workers will replace only the frames that need imputation.
                 # All other frames are already correct and stay as copied here.
                 # The caller's original array is separate and remains unchanged.
-                np.copyto(shared_output, linearized_image_or_buffer)
+                shared_output[:] = linearized_image_or_buffer
 
                 # Step 4: start the workers and assign one task per flagged frame.
                 # For example, three flagged frames need at most three workers,
@@ -1767,6 +1817,7 @@ def impute_pixel_values(
     if visualize_results is True:
         fig: plt.Figure
         axes: np.ndarray
+
         # Create aligned before/after panels for visual inspection of this stage.
         fig, axes = plt.subplots(1, 2, figsize=(12, 4))
         fig.suptitle(
@@ -1816,18 +1867,23 @@ def _demosaic_interpolation_weights(
     """
     rows: int
     cols: int
+
     # Separate the spatial dimensions for coordinate generation and reshaping.
     rows, cols = image_shape
+
     # Decode the immutable coordinate cache key into row/column pairs.
     coordinates: np.ndarray = np.frombuffer(coordinate_bytes, dtype=np.int64).reshape(
         -1, 2
     )
+
     # Convert row/column sites into one-based X/Y coordinates.
     sample_points: np.ndarray = coordinates[:, ::-1].astype(np.float64) + 1
     query_y: np.ndarray
     query_x: np.ndarray
+
     # Build row and column indices for the full output image grid.
     query_y, query_x = np.indices(image_shape, dtype=np.float64)
+
     # Pair flattened output X/Y coordinates for triangulation queries.
     query_points: np.ndarray = np.column_stack(
         (query_x.ravel() + 1, query_y.ravel() + 1)
@@ -1835,51 +1891,67 @@ def _demosaic_interpolation_weights(
 
     # Use the same tie-breaking shear as the scattered interpolation fallback.
     sheared_samples: np.ndarray = sample_points.copy()
+
     # Prepare output coordinates for the same shear applied to sample positions.
     sheared_queries: np.ndarray = query_points.copy()
+
     # Apply the tie-breaking shear to sample Y coordinates.
     sheared_samples[:, 1] += WORLD_TRIANGULATION_SHEAR * sheared_samples[:, 0]
+
     # Apply the same affine shear to output query Y coordinates.
     sheared_queries[:, 1] += WORLD_TRIANGULATION_SHEAR * sheared_queries[:, 0]
+
     # Triangulate the sheared sample lattice to select consistent cell diagonals.
     triangulation: Delaunay = Delaunay(sheared_samples)
+
     # Find the triangle containing each query, using negative indices outside the hull.
     simplex: np.ndarray = triangulation.find_simplex(sheared_queries)
+
     # Select output pixels that can use barycentric interpolation.
-    inside: np.ndarray = np.flatnonzero(simplex >= 0)
+    inside: np.ndarray = np.where(simplex >= 0)[0]
 
     # Store three barycentric weights per interior pixel; reuse them every frame.
     transforms: np.ndarray = triangulation.transform[simplex[inside]]
-    # Compute interpolation weights from the cached triangle transforms.
-    weights: np.ndarray = np.einsum(
-        "nij,nj->ni", transforms[:, :2], sheared_queries[inside] - transforms[:, 2]
-    )
+
+    # Each transform row gives one corner weight from the query's X/Y offset.
+    offsets: np.ndarray = sheared_queries[inside] - transforms[:, 2]
+    weights: np.ndarray = np.empty((len(inside), 2), dtype=float)
+    for corner in range(2):
+        weights[:, corner] = transforms[:, corner, 0] * offsets[:, 0] + transforms[:, corner, 1] * offsets[:, 1]
+
     # Complete the third barycentric weight so each triangle's weights sum to one.
     weights = np.column_stack((weights, 1 - weights.sum(axis=1)))
+
     # Map each interior query to the three samples at its triangle corners.
     vertices: np.ndarray = triangulation.simplices[simplex[inside]]
 
     # Edge pixels copy the nearest sample, using the existing MATLAB tie rule.
-    outside: np.ndarray = np.flatnonzero(simplex < 0)
+    outside: np.ndarray = np.where(simplex < 0)[0]
+
     # Index the original sample coordinates for nearest-neighbor queries.
     tree: cKDTree = cKDTree(sample_points)
     distances: np.ndarray
+
     # Measure the nearest-sample distance for each exterior query.
     distances, _ = tree.query(query_points[outside])
+
     # Collect equally close samples before applying the deterministic rank rule.
     ties: list[list[int]] = tree.query_ball_point(
         query_points[outside], distances * (1 + 1e-9) + 1e-12
     )
     sample_rows: np.ndarray
     sample_cols: np.ndarray
+
     # Separate the zero-based coordinates used by the Bayer ordering rule.
     sample_rows, sample_cols = coordinates.T
+
     # Build MATLAB-compatible ordering for resolving equally close sample choices.
     rank: np.ndarray = (
         ((sample_rows % 2) * 2 + sample_cols % 2) * rows * cols
         + sample_cols * rows
         + sample_rows
     )
+
     # Choose the highest-ranked sample among each exterior query's ties.
     nearest: np.ndarray = np.array(
         [indices[np.argmax(rank[indices])] for indices in ties], dtype=np.int64
@@ -1919,6 +1991,7 @@ def _interpolate_demosaic_samples(
         or degenerate triangulations fall back to scattered interpolation with
         nearest extrapolation.
     """
+
     # Normal reconstructed frames are finite: triangulate only on the first call.
     if np.all(np.isfinite(sample_values)):
         # Encode channel geometry as an immutable key for cached interpolation weights.
@@ -1970,10 +2043,13 @@ def _interpolate_channel(
     """
     rows: int
     cols: int
+
     # Separate the spatial dimensions for coordinate generation and reshaping.
     rows, cols = image_shape
+
     # Extract the measured row positions for the selected color channel.
     channel_rows: np.ndarray = channel_idx[:, 0]
+
     # Extract the corresponding measured column positions.
     channel_cols: np.ndarray = channel_idx[:, 1]
 
@@ -1985,6 +2061,7 @@ def _interpolate_channel(
 
     # Prepare work values by turning Inf and NaN into NaN for the interpolant.
     work_sub: np.ndarray = sub_val.copy()
+
     # Exclude infinite measurements from the interpolation fit.
     work_sub[np.isinf(work_sub)] = np.nan
 
@@ -2049,10 +2126,13 @@ def _interpolate_ratio_channel(
     """
     rows: int
     cols: int
+
     # Separate the spatial dimensions for coordinate generation and reshaping.
     rows, cols = image_shape
+
     # Extract the measured row positions for the selected color channel.
     channel_rows: np.ndarray = channel_idx[:, 0]
+
     # Extract the corresponding measured column positions.
     channel_cols: np.ndarray = channel_idx[:, 1]
 
@@ -2064,6 +2144,7 @@ def _interpolate_ratio_channel(
 
     # Prepare work values by turning Inf into NaN for the interpolant.
     work_sub: np.ndarray = sub_val.copy()
+
     # Exclude infinite measurements from the interpolation fit.
     work_sub[np.isinf(work_sub)] = np.nan
 
@@ -2148,6 +2229,7 @@ def _demosaic_radiance_map_rcd_single(
     """
     rows: int
     cols: int
+
     # Separate the spatial dimensions for coordinate generation and reshaping.
     rows, cols = radiance_map.shape
 
@@ -2167,6 +2249,7 @@ def _demosaic_radiance_map_rcd_single(
     else:
         # Preserve support for other Bayer patterns and frame dimensions.
         cell_positions: tuple[tuple[int, int], ...] = ((0, 0), (0, 1), (1, 0), (1, 1))
+
         # Collect the sensor coordinates used to reconstruct each RGB channel.
         rgb_idx = [
             np.array(
@@ -2194,6 +2277,7 @@ def _demosaic_radiance_map_rcd_single(
     full_grid_r: np.ndarray = _interpolate_ratio_channel(
         radiance_map, rgb_idx[0], full_grid_g, (rows, cols), ratio_epsilon
     )
+
     # Reconstruct blue using its interpolated ratio to the full green guide.
     full_grid_b: np.ndarray = _interpolate_ratio_channel(
         radiance_map, rgb_idx[2], full_grid_g, (rows, cols), ratio_epsilon
@@ -2286,6 +2370,7 @@ def _demosaic_shared_worker(
         disjoint RGB frame, releases its NumPy views, and closes both handles
         without unlinking them.
     """
+
     # Open the shared Bayer input allocation for this operation.
     input_memory: SharedMemory = SharedMemory(name=input_name)
     try:
@@ -2296,6 +2381,7 @@ def _demosaic_shared_worker(
             source: np.ndarray = np.ndarray(
                 input_shape, dtype=np.float64, buffer=input_memory.buf
             )
+
             # Map the shared output bytes to their float64 array shape without copying.
             output: np.ndarray = np.ndarray(
                 (*input_shape, 3), dtype=np.float64, buffer=output_memory.buf
@@ -2343,6 +2429,7 @@ def _demosaic_shared_buffer(
         Image data live in shared memory; the returned copy owns ordinary NumPy
         storage after cleanup.
     """
+
     # Allocate parent-owned shared storage for the Bayer input.
     input_memory: SharedMemory = SharedMemory(create=True, size=values.nbytes)
     try:
@@ -2353,13 +2440,14 @@ def _demosaic_shared_buffer(
             shared_input: np.ndarray = np.ndarray(
                 values.shape, dtype=np.float64, buffer=input_memory.buf
             )
+
             # Expose shared output storage with a trailing RGB channel axis.
             shared_output: np.ndarray = np.ndarray(
                 (*values.shape, 3), dtype=np.float64, buffer=output_memory.buf
             )
             try:
                 # Copy input once. Each worker writes a disjoint RGB frame.
-                np.copyto(shared_input, values)
+                shared_input[:] = values
                 worker_pool.starmap(
                     _demosaic_shared_worker,
                     (
@@ -2375,6 +2463,7 @@ def _demosaic_shared_buffer(
                     ),
                     chunksize=1,
                 )
+
                 # Return ordinary NumPy storage before releasing shared memory.
                 return shared_output.copy()
             finally:
@@ -2458,6 +2547,7 @@ def demosaic_radiance_map_rcd(
         serial to avoid repeatedly paying startup and cache-construction costs.
         Measurements: tmp/benchmark_demosaic_large_buffers.json.
     """
+
     # Normalize incoming Bayer radiance to double precision.
     values: np.ndarray = np.asarray(radiance_map_or_buffer, dtype=np.float64)
 
@@ -2494,11 +2584,13 @@ def demosaic_radiance_map_rcd(
     if visualize_results is True:
         # Radiance is unbounded, so stretch the middle 98% into the display range.
         finite_values: np.ndarray = result[np.isfinite(result)]
+
         # Copy RGB output for display scaling without altering returned radiance.
         display_result: np.ndarray = result.copy()
         if finite_values.size:
             lower: float
             upper: float
+
             # Use the finite first and ninety-ninth percentiles as display limits.
             lower, upper = np.percentile(finite_values, (1, 99))
             if upper > lower:
@@ -2509,6 +2601,7 @@ def demosaic_radiance_map_rcd(
 
         fig: plt.Figure
         axes: np.ndarray
+
         # Create aligned before/after panels for visual inspection of this stage.
         fig, axes = plt.subplots(1, 2, figsize=(12, 4))
         fig.suptitle(
@@ -2577,6 +2670,7 @@ def apply_fielding_function(
             f"Fielding function visualization only supports a single frame "
             f"with shape (rows, cols). Got shape {image_or_video.shape}."
         )
+
         # Reserve the original image only when a comparison plot is requested.
         unmodified_image_or_video = image_or_video.copy()
 
@@ -2594,6 +2688,7 @@ def apply_fielding_function(
     if visualize_results is True:
         fig: plt.Figure
         axes: np.ndarray
+
         # Create aligned before/after panels for visual inspection of this stage.
         fig, axes = plt.subplots(1, 2, figsize=(12, 4))
         fig.suptitle(
@@ -2619,6 +2714,7 @@ def apply_fielding_function(
 def apply_color_correction(
     image_or_video: np.ndarray,
     visualize_results: bool = False,
+    bayer_correction_matrix: np.ndarray | None = None,
 ) -> None:
     """Apply calibrated Bayer-site RGB scaling factors in place.
 
@@ -2631,6 +2727,9 @@ def apply_color_correction(
             When ``True``, display a before/after figure. Visualization supports
             only a single ``(rows, cols)`` frame and asserts otherwise.
 
+        bayer_correction_matrix (np.ndarray | None):
+            Per-site RGB weights for the input layout. Defaults to the cached BGGR map.
+
     Returns:
         None. The supplied array is modified in place. When visualization is
         enabled, the before/after figure is displayed without returning it.
@@ -2639,13 +2738,7 @@ def apply_color_correction(
         ValueError: If no cached correction map exists for the frame shape.
 
     Notes:
-        The correction constants in ``WORLD_RGB_SCALARS`` are applied to raw
-        Bayer samples using a cached BGGR weight map for each image size. The
-        same 2-D map broadcasts across every frame of a buffer.
-
-        The cached correction map assigns calibrated RGB weights to BGGR sensor
-        sites. It broadcasts across a buffer and modifies the supplied floating-
-        point array in place.
+        The same 2-D correction map broadcasts across every frame of a buffer.
     """
 
     # Input must either be a single image or a buffer of images
@@ -2662,6 +2755,7 @@ def apply_color_correction(
             f"Color correction visualization only supports a single frame "
             f"with shape (rows, cols). Got shape {image_or_video.shape}."
         )
+
         # Reserve the original image only when a comparison plot is requested.
         unmodified_image_or_video = image_or_video.copy()
 
@@ -2673,8 +2767,12 @@ def apply_color_correction(
         raise ValueError(
             f"Unsupported image shape for Bayer color correction: {image_shape}."
         )
+
     # Retrieve the cached per-site RGB correction weights for this geometry.
-    bayer_correction_matrix: np.ndarray = WORLD_BAYER_CORRECTION_MATRICES[image_shape]
+    if bayer_correction_matrix is None:
+        bayer_correction_matrix = WORLD_BAYER_CORRECTION_MATRICES[image_shape]
+    elif bayer_correction_matrix.shape != image_shape:
+        raise ValueError(f"Bayer correction matrix must have shape {image_shape}.")
 
     # Elementwise multiplication writes directly to the input. Broadcasting
     # avoids creating a separate weight map for each frame in a buffer.
@@ -2684,6 +2782,7 @@ def apply_color_correction(
     if visualize_results is True:
         fig: plt.Figure
         axes: np.ndarray
+
         # Create aligned before/after panels for visual inspection of this stage.
         fig, axes = plt.subplots(1, 2, figsize=(12, 4))
         fig.suptitle(
@@ -4769,6 +4868,7 @@ def compute_foveated_opponent_map(
 
     # Add a temporary frame axis so both input forms share the same loop.
     frames: np.ndarray = radiance[None] if single else radiance
+
     # Read the calibrated viewing angles associated with every native camera pixel.
     angular_calibration: dict[str, object] = scipy.io.loadmat(
         _DERIVED_CALIBRATION_DIR / "cameraToVisualAngles.mat"
@@ -4802,13 +4902,8 @@ def compute_foveated_opponent_map(
     )
 
     # Accept either a shared fixation or one fixation per frame.
-    if gaze.shape == (2,):
-
-        # Repeat one fixation across every frame in the buffer.
-        gaze = np.broadcast_to(gaze, (len(frames), 2))
-
-    # Require one X/Y coordinate pair for every frame after broadcasting.
-    if gaze.shape != (len(frames), 2):
+    shared_fixation: bool = gaze.shape == (2,)
+    if not shared_fixation and gaze.shape != (len(frames), 2):
         raise ValueError("Gaze must be an (X, Y) pair or one pixel pair per frame")
 
     # Construct the default horizontal angular grid when none was supplied.
@@ -4843,7 +4938,8 @@ def compute_foveated_opponent_map(
     index: int
     frame: np.ndarray
     xy: np.ndarray
-    for index, (frame, xy) in enumerate(zip(frames, gaze)):
+    for index, frame in enumerate(frames):
+        xy = gaze if shared_fixation else gaze[index]
 
         # Leave the preallocated NaN output for frames lacking finite gaze.
         if not np.all(np.isfinite(xy)):
@@ -4903,7 +4999,9 @@ def compute_foveated_opponent_map(
             L: np.ndarray
             M: np.ndarray
             S: np.ndarray
-            L, M, S = np.moveaxis(lms * w, -1, 0)
+            L = lms[..., 0] * w[0]
+            M = lms[..., 1] * w[1]
+            S = lms[..., 2] * w[2]
 
         # Form the achromatic channel by summing weighted L and M responses.
         ach: np.ndarray = L + M
@@ -4975,7 +5073,7 @@ def compute_scene_illuminance(
     if single_image:
         # Change (rows, columns, 3) to (1, rows, columns, 3). This adds a frame
         # dimension without duplicating pixels, allowing the loop to process one frame.
-        frames = np.expand_dims(images, axis=0)
+        frames = images[None, ...]
     else:
         # A buffer already has its frame dimension first, so use it directly.
         frames = images
@@ -5033,7 +5131,7 @@ def compute_scene_illuminance(
 def world_transformation_pipeline(
     raw_frame_or_buffer: np.ndarray,
     agc_settings: dict[str, float | np.ndarray],
-    gaze_angles_xy: np.ndarray | None = None,
+    gaze_xy_px: np.ndarray | None = None,
     age: int | None = None,
     n_workers: int = WORLD_IMPUTATION_WORKERS,
     stagewise_output: list[np.ndarray] | None = None,
@@ -5042,17 +5140,10 @@ def world_transformation_pipeline(
     camera_bit_depth: int = 8,
     radiance_agc_target: float = 127.0,
     demosaic_ratio_epsilon: float = 1e-6,
+    balance_neutral: bool = False,
+    bayer_pattern: str = "BGGR",
 ) -> dict[str, np.ndarray | dict[str, object]]:
     """Reconstruct RGB radiance and return foveated opponent cone radiance.
-
-    The result matches MATLAB ``computeFoveatedOpponentMap`` with fixed cone
-    weights (neutral balancing disabled), after reconstruction and demosaicing. Each processing stage calls its standalone
-    helper, whose ``visualize_results`` option can be used independently.
-
-    Raw input is preserved. After imputation, the fielding, color, and radiance
-    corrections reuse one output array to avoid copying an entire buffer at
-    every stage. ``n_workers`` controls frame-wise imputation; use 1 for serial
-    processing. Digital gain enters only through the radiance AGC set point.
 
     Args:
         raw_frame_or_buffer (np.ndarray):
@@ -5063,9 +5154,8 @@ def world_transformation_pipeline(
             Exposure, analog gain, and digital gain as scalars or one value per
             frame. Accepts legacy or modern metadata keys.
 
-        gaze_angles_xy (np.ndarray | None):
-            Camera pixel X/Y (one-based, as in MATLAB), despite the legacy name;
-            a pair or one pair per frame. None uses the image center.
+        gaze_xy_px (np.ndarray | None):
+            One-based camera pixel coordinates, as one X/Y pair or one pair per frame. None uses the image center.
 
         age (int | None):
             Reserved for later processing; unused here.
@@ -5081,6 +5171,13 @@ def world_transformation_pipeline(
 
         demosaic_ratio_epsilon (float):
             Denominator offset for color/green ratios, default 1e-6.
+
+        balance_neutral (bool):
+            Use each frame's valid scene mean to balance the M and S cone weights.
+            Defaults to False, which uses the fixed LMS weights (1.0, 1.33, 5.0).
+
+        bayer_pattern (str):
+            Sensor tile in row-major order: BGGR (default), RGGB, GRBG, or GBRG.
 
         n_workers (int):
             Maximum number of processes used for frame-wise imputation. Use 1
@@ -5122,20 +5219,6 @@ def world_transformation_pipeline(
         reuse the imputed array in place. Digital gain enters through the AGC
         set point. Each standalone stage exposes its own visualization option.
 
-        Benchmarked on 2026-10-05 on a Mac Studio (Mac15,14), Apple M3 Ultra,
-        28-core CPU (20 performance + 8 efficiency), 256 GB unified memory,
-        macOS 15.3 (arm64).
-        Imputation compared 1/2/4/6/8/12 workers on 120 real 480 x 640 frames,
-        including process startup and shared-memory transfers. Six was chosen
-        as the baseline (48.2 s; eight was slightly faster at 47.3 s).
-        Demosaicing compared 8/12/16/24/28 workers on sequential 3,600-frame
-        float64 buffers using repeated seeded radiance data and persistent pools.
-        Three warmed calls included allocation, copies, and cleanup; sixteen
-        was fastest tested at 10.39 s/buffer, with a 22.77 s first call.
-        Estimated demosaicing time for ten buffers is 116.3 s, excluding file I/O
-        and other stages. All configurations matched their serial references.
-        See tmp/benchmark_imputation_workers.json and
-        tmp/benchmark_demosaic_large_buffers.json for the measurements.
     """
 
     # Accept one Bayer image or a leading frame axis containing Bayer images.
@@ -5161,6 +5244,13 @@ def world_transformation_pipeline(
         or image_shape not in WORLD_BAYER_CORRECTION_MATRICES
     ):
         raise ValueError(f"Unsupported calibrated image shape: {image_shape}.")
+
+    # Match each site's color correction weight to the layout used for imputation and demosaicing.
+    bayer_pattern = bayer_pattern.upper()
+    if bayer_pattern == "BGGR":
+        bayer_correction_matrix = WORLD_BAYER_CORRECTION_MATRICES[image_shape]
+    else:
+        bayer_correction_matrix = generate_bayer_correction_matrix(image_shape, bayer_pattern)
 
     # Enable independent stage snapshots only when the caller supplies a list.
     store_stagewise_output: bool = stagewise_output is not None
@@ -5196,6 +5286,7 @@ def world_transformation_pipeline(
         clipping_exponent=WORLD_FULL_WELL_CLIPPING_EXPONENT,
         visualize_results=False,
     )
+
     # Rename the same array after the in-place operation; no data are copied.
     linearized: np.ndarray = quantization_corrected
     if store_stagewise_output is True:
@@ -5206,10 +5297,11 @@ def world_transformation_pipeline(
     # does not multiply pixel values by digital gain before this step.
     imputed: np.ndarray = impute_pixel_values(
         linearized,
-        bayer_pattern="BGGR",
+        bayer_pattern=bayer_pattern,
         visualize_results=False,
         n_workers=n_workers,
     )
+
     # Imputation allocates its output, so this stage uses the returned array.
     if store_stagewise_output is True:
         stagewise_output.append(imputed.copy())
@@ -5218,6 +5310,7 @@ def world_transformation_pipeline(
     # The helper modifies the array in place. The new name below refers to the
     # same array, making the next stage clear without allocating another copy.
     apply_fielding_function(imputed, visualize_results=False)
+
     # Rename the same array after fielding; this alias does not copy data.
     fielding_corrected: np.ndarray = imputed
     if store_stagewise_output is True:
@@ -5228,7 +5321,9 @@ def world_transformation_pipeline(
     apply_color_correction(
         fielding_corrected,
         visualize_results=False,
+        bayer_correction_matrix=bayer_correction_matrix,
     )
+
     # Rename the same array after RGB correction; this alias does not copy data.
     color_corrected: np.ndarray = fielding_corrected
     if store_stagewise_output is True:
@@ -5244,6 +5339,7 @@ def world_transformation_pipeline(
         camera_bit_depth=camera_bit_depth,
         visualize_results=False,
     )
+
     # Rename the same array after radiance scaling; this alias does not copy data.
     radiance_map: np.ndarray = color_corrected
     if store_stagewise_output is True:
@@ -5253,7 +5349,7 @@ def world_transformation_pipeline(
     # The standalone helper reuses interpolation weights across buffered frames.
     demosaiced: np.ndarray = demosaic_radiance_map_rcd(
         radiance_map,
-        bayer_pattern="BGGR",
+        bayer_pattern=bayer_pattern,
         worker_pool=demosaic_pool,
         ratio_epsilon=demosaic_ratio_epsilon,
     )
@@ -5264,7 +5360,7 @@ def world_transformation_pipeline(
     opponent: np.ndarray
     cone_weights: np.ndarray
     opponent, cone_weights = compute_foveated_opponent_map(
-        demosaiced, gaze_angles_xy, balance_neutral=False, azimuth=azimuth, elevation=elevation,
+        demosaiced, gaze_xy_px, balance_neutral=balance_neutral, azimuth=azimuth, elevation=elevation,
     )
     if store_stagewise_output is True:
         stagewise_output.append(opponent.copy())
@@ -5293,9 +5389,7 @@ def world_transformation_pipeline(
             "WORLD_RADIOMETRIC_CALIBRATION": WORLD_RADIOMETRIC_CALIBRATION,
             "WORLD_RGB_SCALARS": WORLD_RGB_SCALARS,
             "WORLD_RADIOMETRIC_CORRECTION_MAP": WORLD_RADIOMETRIC_CORRECTION_MAP,
-            "WORLD_BAYER_CORRECTION_MATRICES": WORLD_BAYER_CORRECTION_MATRICES[
-                image_shape
-            ],
+            "WORLD_BAYER_CORRECTION_MATRICES": bayer_correction_matrix,
             "WORLD_INTEGRATED_RADIANCE_CALIBRATION": WORLD_INTEGRATED_RADIANCE_CALIBRATION,
             "WORLD_AGC_TO_RADIANCE_P": WORLD_AGC_TO_RADIANCE_P,
             "WORLD_MEAN_SPATIAL_CORRECTIONS": WORLD_MEAN_SPATIAL_CORRECTIONS[
@@ -5304,7 +5398,7 @@ def world_transformation_pipeline(
             "WORLD_TRIANGULATION_SHEAR": WORLD_TRIANGULATION_SHEAR,
             "agc_settings": agc_settings,
             "image_shape": image_shape,
-            "bayer_pattern": "BGGR",
+            "bayer_pattern": bayer_pattern,
             "original_bit_depth": camera_bit_depth,
             "quantization_bias": quantization_correction,
             "radiance_agc_target": radiance_agc_target,
@@ -5316,7 +5410,7 @@ def world_transformation_pipeline(
             "elevation": elevation,
             "angle_units": "degrees",
             "gaze_coordinates": "one-based camera pixels (X,Y)",
-            "balance_neutral": False,
+            "balance_neutral": balance_neutral,
             "rgb2lmsMatrix": np.asarray(photoreceptor_calibration["rgb2lmsMatrix"], dtype=np.float64),
             "rgb2lumVector": np.asarray(photoreceptor_calibration["rgb2lumVector"], dtype=np.float64).reshape(3),
         }
@@ -5678,7 +5772,7 @@ def opponentmap_to_videoframe(
     single_image: bool = opponentmaps.ndim == 3
     maps: np.ndarray
     if single_image:
-        maps = np.expand_dims(opponentmaps, axis=0)
+        maps = opponentmaps[None, ...]
     else:
         maps = opponentmaps
 
