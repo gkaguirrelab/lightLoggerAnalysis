@@ -294,49 +294,64 @@ def inspect_video_FPS(video_path: str) -> float:
     return fps
 
 def inspect_video_frame_count(video_path: str) -> int:
-    """Return the total number of frames in a video.
-
-    First attempts to read the frame count from cv2 metadata. If that
-    returns zero, falls back to counting frames by iterating through
-    the entire video.
+    """Count video frames by reading sequentially until the first failed read.
 
     Args:
         video_path: Path to the video file.
 
     Returns:
-        Total number of frames in the video.
+        Number of consecutive frames OpenCV read from the start of the video.
+        Returns zero if OpenCV could not read the first frame.
+
+    Warns:
+        RuntimeWarning: If OpenCV's metadata frame count differs from the
+            readable frame count. The warning includes the path and both counts.
+
+    Raises:
+        AssertionError: If the video path does not exist.
+        RuntimeError: If OpenCV cannot open the video, the metadata count
+            cannot be read as an integer, or OpenCV raises a decoding error.
     """
     assert os.path.exists(video_path), f"Video path: {video_path} does not exist"
 
-    # Open the video via cv2 
-    video_stream: cv2.VideoCapture = cv2.VideoCapture(video_path)
+    # First, open the video via cv2.
+    try:
+        video_stream: cv2.VideoCapture = cv2.VideoCapture(video_path)
+    except Exception as error:
+        raise RuntimeError(f"Could not open video at {video_path}") from error
 
-    # Immediately see if we can get a result. Sometimes this is erroneously 0 
-    frame_count = int(video_stream.get(cv2.CAP_PROP_FRAME_COUNT))
-    if(frame_count != 0):
-        video_stream.release() 
-        return frame_count
+    try:
+        # cv2 can return a capture even when it could not open the file.
+        if not video_stream.isOpened():
+            raise RuntimeError(f"Could not open video at {video_path}")
 
-    # Next, write frames to the video 
-    frame_num: int = 0
-    while(True):
-        # Attempt to read in a video 
-        # from the stream 
-        ret, frame = video_stream.read() 
+        # Get the frame count stored in the video metadata.
+        try:
+            cv2_metadata_frame_count: int = int(video_stream.get(cv2.CAP_PROP_FRAME_COUNT))
+        except Exception as error:
+            raise RuntimeError(f"Could not read frame count metadata for {video_path}") from error
 
-        # If we could not read in the frame 
-        # we reached the end of the video
-        if(not ret): 
-            break
+        # Read from the start and count each frame until the first failed read.
+        readable_frame_count: int = 0
+        try:
+            while video_stream.read()[0]:
+                readable_frame_count += 1
+        except Exception as error:
+            raise RuntimeError(f"Could not decode frame {readable_frame_count} of {video_path}") from error
+    finally:
+        # Close the stream even if reading the metadata or a frame failed.
+        video_stream.release()
 
-        # Increment the frame number 
-        frame_num += 1 
-
-    # Close the capture stream 
-    video_stream.release()  
-
-    # Return the number of frames 
-    return frame_num
+    # Warn if the metadata disagrees with the number of frames we could read.
+    if cv2_metadata_frame_count != readable_frame_count:
+        warnings.warn(
+            f"OpenCV metadata frame count ({cv2_metadata_frame_count}) differs from the "
+            f"readable frame count ({readable_frame_count}) for video at {video_path}. "
+            f"Returning the readable frame count.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return readable_frame_count
 
 
 def mesaure_video_saturation(
@@ -599,79 +614,52 @@ def destruct_video(video_path: str, start_frame: int=0, end_frame: int=float("in
         Numpy array of frames if q is None, otherwise None (frames are
         streamed to the queue).
     """
-    # Let's get some information about the video 
-    frame_height, frame_width = inspect_video_framesize(video_path)
-    num_frames: int = inspect_video_frame_count(video_path)
+    # A finite, nonnegative interval can be decoded without a counting pass.
+    capture = None
+    try:
+        if end_frame == float("inf") or start_frame < 0 or end_frame < 0:
+            num_frames = inspect_video_frame_count(video_path)
+            if end_frame == float("inf"):
+                end_frame = num_frames
+            elif end_frame < 0:
+                end_frame += num_frames
+            if start_frame < 0:
+                start_frame += num_frames
 
-    # Support inf indexing
-    end_frame = end_frame if end_frame != float("inf") else num_frames  
+        frames = None
+        if q is None:
+            height, width = inspect_video_framesize(video_path)
+            shape = (end_frame - start_frame, height, width)
+            frames = np.empty(shape if is_grayscale else (*shape, 3), dtype=np.uint8)
 
-    # Support negative indexing
-    if(start_frame < 0):
-        start_frame = int(num_frames - abs(start_frame))
+        capture = cv2.VideoCapture(video_path)
+        if not capture.isOpened():
+            raise RuntimeError(f"Could not open video: {video_path}")
+        if start_frame:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
-    if(end_frame < 0):
-        end_frame = int(num_frames - abs(end_frame))
+        indices = range(start_frame, end_frame)
+        for frame_num in tqdm(indices) if verbose else indices:
+            if stop_event is not None and stop_event.is_set():
+                break
+            ok, frame = capture.read()
+            if not ok:
+                if q is None:
+                    raise RuntimeError(f"Could not read frame {frame_num} from {video_path}")
+                break
+            conversion = cv2.COLOR_BGR2GRAY if is_grayscale else cv2.COLOR_BGR2RGB
+            frame = cv2.cvtColor(frame, conversion)
+            if q is None:
+                frames[frame_num - start_frame] = frame
+            else:
+                q.put(frame)
+        return frames
+    finally:
+        if capture is not None:
+            capture.release()
+        if q is not None:
+            q.put(None)
 
-
-    output_shape: tuple = (end_frame - start_frame, frame_height, frame_width) if is_grayscale is True else (end_frame - start_frame, frame_height, frame_width, 3)
-
-    # Open the video via cv2 
-    video_stream: cv2.VideoCapture = cv2.VideoCapture(video_path)
-
-    # Initialize a container to hold the frames 
-    frames: np.ndarray | None = None if q is not None else np.empty(shape=output_shape, dtype=np.uint8)
-
-    # Stream the frames in from the video 
-    iterator: Iterable = tqdm(range(start_frame, end_frame)) if verbose is True else range(start_frame, end_frame)
-    insertion_idx: int = 0 
-
-    # Set the cursor at the start of the range we want to explore 
-    video_stream.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-    for frame_num in iterator:
-        # Attempt to read in a video 
-        # from the stream 
-        ret, frame = video_stream.read() 
-
-        # If we could not read in the frame 
-        # or we finished capturing the desired frames
-        # end the loop
-        if(not ret): 
-            # If streaming these frames elsewhere, apply 
-            # None to the queue 
-            if(q is not None): q.put(None)
-            break 
-
-        # If this process has been killed, exit gracefully 
-        if(stop_event is not None and stop_event.is_set()):
-            break
-
-        # if we want a grayscale video, 
-        # convert to grayscale
-        if(is_grayscale is True): 
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        else:
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-        # Append this frame to the frame list 
-        # Or add to the queue if provided for streaming
-
-        if(q is not None):
-            q.put(frame)
-        else:
-            frames[insertion_idx] = frame
-
-        insertion_idx += 1 
-
-    # Close the capture stream 
-    video_stream.release()  
-
-    # If streaming from a queue, simply return None
-    if(q is not None): 
-        q.put(None)
-        return None
-
-    return frames
 
 def video_to_hdf5(video_path: str, output_path: str,
                  color_mode: Literal["GRAY", "RGB", "BGR"]="RGB",

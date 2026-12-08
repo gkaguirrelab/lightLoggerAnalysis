@@ -29,11 +29,15 @@ from natsort import natsorted, natsort_keygen
 import re
 from tqdm.auto import tqdm
 from typing import Any, BinaryIO, Iterable, Literal
+import errno
 import pathlib
 import sys
 import zipfile
 import warnings
 import math
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+from threading import Event
 import tempfile
 import h5py
 import matplotlib.pyplot as plt
@@ -527,6 +531,48 @@ def get_pupil_cloud_apikey() -> str:
     with open(api_key_path, "r") as f:
         return f.readline().strip()
 
+def _publish_processed_file(source: str, destination: str) -> None:
+    try:
+        os.replace(source, destination)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+
+    # Across volumes, finish copying before replacing the previous output.
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(destination), delete=False) as staged:
+        staged_path = pathlib.Path(staged.name)
+    try:
+        shutil.copy2(source, staged_path)
+        os.replace(staged_path, destination)
+    finally:
+        staged_path.unlink(missing_ok=True)
+
+
+def _write_neon_video_frames(video_path: str, frames: h5py.Dataset, buffer_size: int) -> None:
+    """Decode sequentially and write RGB frames in order on the calling thread."""
+    frame_queue = Queue(maxsize=buffer_size)
+    stop = Event()
+    written = 0
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        producer = executor.submit(
+            video_io.destruct_video, video_path, end_frame=len(frames), q=frame_queue, stop_event=stop
+        )
+        try:
+            while (frame := frame_queue.get()) is not None:
+                frames[written] = frame
+                written += 1
+        except BaseException:
+            # Free queue space so the decoder can exit after a write failure.
+            stop.set()
+            while frame_queue.get() is not None:
+                pass
+            raise
+        producer.result()
+    if written != len(frames):
+        raise RuntimeError(f"Decoded {written} of {len(frames)} expected frames from {video_path}")
+
+
 def combine_and_align_processed_data(
     raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
     processing_dir_path: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
@@ -645,18 +691,10 @@ def combine_and_align_processed_data(
                 # Skip this recording only if both output files were completed
                 if not overwrite_existing and os.path.isfile(processed_output_filepath) and os.path.isfile(data_output_filepath):
                     with h5py.File(processed_output_filepath, "r") as existing_full:
-                        full_completed: bool = (
-                            bool(existing_full.attrs.get("completed", False))
-                            and "gkaMinispect/timestamps" in existing_full
-                            and "gkaMinispect/data/spectrum/S" in existing_full
-                        )
+                        full_completed: bool = bool(existing_full.attrs.get("completed", False))
 
                     with h5py.File(data_output_filepath, "r") as existing_light:
-                        light_completed: bool = (
-                            bool(existing_light.attrs.get("completed", False))
-                            and "gkaMinispect/timestamps" in existing_light
-                            and "gkaMinispect/data/spectrum/S" in existing_light
-                        )
+                        light_completed: bool = bool(existing_light.attrs.get("completed", False))
 
                     if full_completed and light_completed:
                         continue
@@ -686,8 +724,10 @@ def combine_and_align_processed_data(
                 os.makedirs(data_recording_path, exist_ok=True)
 
                 # Build both files before replacing either output so a failed write can be retried
-                with tempfile.TemporaryDirectory(dir=processed_recording_path) as full_temp_dir:
-                    with tempfile.TemporaryDirectory(dir=data_recording_path) as light_temp_dir:
+                desktop: pathlib.Path = pathlib.Path.home() / "Desktop"
+                desktop.mkdir(exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=desktop) as full_temp_dir:
+                    with tempfile.TemporaryDirectory(dir=desktop) as light_temp_dir:
                         full_temp_path: str = os.path.join(full_temp_dir, "processedFull.hdf5")
                         light_temp_path: str = os.path.join(light_temp_dir, "processedLight.hdf5")
 
@@ -904,21 +944,15 @@ def combine_and_align_processed_data(
                                 )
                                 light_output.create_dataset("neonWorld/data/frames", shape=(0,), dtype=np.uint8)
 
-                                # Read up to 1000 consecutive RGB frames and write them into the matching rows.
-                                buffer_size: int = 1000
-                                for start_frame in range(0, frame_count, buffer_size):
-                                    stop_frame: int = min(start_frame + buffer_size, frame_count)
-                                    frames[start_frame:stop_frame] = video_io.extract_frames_from_video(
-                                        video_path, range(start_frame, stop_frame)
-                                    )
+                                _write_neon_video_frames(video_path, frames, buffer_size=1000)
 
                                 # Both files are ready now that all sensor groups have been written
                                 full_output.attrs["completed"] = True
                                 light_output.attrs["completed"] = True
 
                         # Replace the existing files with the temporary
-                        os.replace(full_temp_path, processed_output_filepath)
-                        os.replace(light_temp_path, data_output_filepath)
+                        _publish_processed_file(full_temp_path, processed_output_filepath)
+                        _publish_processed_file(light_temp_path, data_output_filepath)
 
 
             
@@ -6173,11 +6207,7 @@ def download_pupil_cloud_recordings(api_key: str,
                                 ) -> None:
 
     
-    # First, we will get a list of all the recordings on pupil cloud
-    """Fetch recording metadata and print both gaze offsets.
-
-    Archive downloads are temporarily commented out. Metadata saving still
-    respects overwrite_existing; offsets are fetched and printed on every call.
+    """Download both Pupil Cloud exports and save the recording metadata.
 
     Recording names are grouped by subject, activity, and their final numeric
     suffix. Every attempt is downloaded and extracted independently beneath
@@ -6185,7 +6215,7 @@ def download_pupil_cloud_recordings(api_key: str,
     ``timeseries_and_video_export`` and ``native_recording_data`` subfolders.
     Each format is skipped independently unless overwrite_existing is True.
     ZIP-internal folders are preserved. Each numbered recording folder also
-    contains cloud_metadata.pkl, which stores the recording response result
+    contains pupil_cloud_metadata.pkl, which stores the recording response result
     as a Python dictionary using dill.
 
     Args:
@@ -6330,8 +6360,70 @@ def download_pupil_cloud_recordings(api_key: str,
                     neon_output_dir, str(recording_number)
                 )
 
+                for folder, endpoint, params in (
+                    # Save the Cloud CSV timeseries and scene video in this folder.
+                    # recordings:raw-data-export requests that export format;
+                    # exclude=[] excludes nothing, so the scene video is included.
+                    ("timeseries_and_video_export", "recordings:raw-data-export",
+                     {"ids": [recording_id], "exclude": []}),
+
+                    # Save the native recording files (including eye videos) here.
+                    # recordings.zip requests the native recording archive;
+                    # only ids is needed to select which recording to download.
+                    ("native_recording_data", "recordings.zip",
+                     {"ids": [recording_id]}),
+                ):
+
+                    output_dir: pathlib.Path = pathlib.Path(recording_output_dir) / folder
+                    save_path: pathlib.Path = output_dir / "download.zip"
+
+                    # If the output dir exists and is a directory
+                    # and we do not want to overwrite it, continue
+                    if (output_dir.exists() and output_dir.is_dir() ) and not overwrite_existing:
+                        continue
+
+                    # Keep the existing output until a new archive is extracted.
+                    # The temporary folder and ZIP are cleaned up on exit.
+                    output_dir.parent.mkdir(parents=True, exist_ok=True)
+                    staging: str
+                    with tempfile.TemporaryDirectory(prefix=".pupil-download-", dir=output_dir.parent) as staging:
+                        save_path = pathlib.Path(staging) / "download.zip"
+                        extracted_dir: pathlib.Path = pathlib.Path(staging) / "extracted"
+                        extracted_dir.mkdir()
+
+                        # Use the original streaming request: no network retry loop
+                        # or additional timeout. HTTP and connection errors propagate.
+                        recording_zip_url: str = f"{api_url}/workspaces/{workspace_id}/{endpoint}"
+                        response: requests.Response
+                        with requests.get(
+                            recording_zip_url, stream=True, params=params,
+                            headers={"api-key": api_key, "workspace_id": workspace_id},
+                        ) as response:
+                            response.raise_for_status()
+                            if verbose:
+                                print(f"Downloading: {subject_id_num} | {activity_name} | recording {recording_number} | {folder}")
+
+                            # Save the streamed response to the temporary ZIP,
+                            # one MiB at a time, without loading it all into memory.
+                            fd: BinaryIO
+                            chunk: bytes
+                            with save_path.open("wb") as fd:
+                                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                                    fd.write(chunk)
+
+                        # Unpack the ZIP inside the temporary staging directory.
+                        # Keep the archive's internal folders as they are.
+                        zip_ref: zipfile.ZipFile
+                        with zipfile.ZipFile(save_path, "r") as zip_ref:
+                            zip_ref.extractall(extracted_dir)
+
+                        # Replace this format's output only after extraction succeeds.
+                        if output_dir.exists():
+                            shutil.rmtree(output_dir)
+                        extracted_dir.rename(output_dir)
+
                 # Save the recording details as a dictionary beside its exports.
-                metadata_path: pathlib.Path = pathlib.Path(recording_output_dir) / "cloud_metadata.pkl"
+                metadata_path: pathlib.Path = pathlib.Path(recording_output_dir) / "pupil_cloud_metadata.pkl"
                 response: requests.Response = requests.get(
                     f"{api_url}/workspaces/{workspace_id}/recordings/{recording_id}",
                     headers={"api-key": api_key, "workspace_id": workspace_id},
@@ -6341,92 +6433,11 @@ def download_pupil_cloud_recordings(api_key: str,
                 if not isinstance(cloud_metadata, dict):
                     raise TypeError(f"Expected a metadata dictionary for recording {recording_id}")
 
-                print(f"Recording: {activity_recording['name']}")
-                print(f"gaze_offset: {cloud_metadata.get('gaze_offset', 'Key not present')}")
-                print(f"android_gaze_offset: {cloud_metadata.get('android_gaze_offset', 'Key not present')}")
-
                 if not metadata_path.exists() or overwrite_existing:
                     os.makedirs(recording_output_dir, exist_ok=True)
                     metadata_file: BinaryIO
                     with metadata_path.open("wb") as metadata_file:
                         dill.dump(cloud_metadata, metadata_file)
-
-
-                # TEMPORARY: archive downloads are disabled while inspecting offsets.
-                # # We will download both the timeseries + scene video endpoint, 
-                # # as well as the "Native recording" endpoint. The former gives us 
-                # # the data for the egocentric video mapper and the later includes
-                # # the eye videos
-
-                # # Resume each format separately: an existing CSV export must not
-                # # suppress the native download. Both preserve ZIP internal paths.
-
-                # # Each tuple supplies three values for one download:
-                # # folder: local subfolder beneath Neon/<recording_number>.
-                # # endpoint: API route appended to /workspaces/<workspace_id>/.
-                # # params: query parameters sent with the GET request;
-                # #         ids selects this recording using its Cloud ID.
-                # for folder, endpoint, params in (
-                #     # Save the Cloud CSV timeseries and scene video in this folder.
-                #     # recordings:raw-data-export requests that export format;
-                #     # exclude=[] excludes nothing, so the scene video is included.
-                #     ("timeseries_and_video_export", "recordings:raw-data-export",
-                #      {"ids": [recording_id], "exclude": []}),
-
-                #     # Save the native recording files (including eye videos) here.
-                #     # recordings.zip requests the native recording archive;
-                #     # only ids is needed to select which recording to download.
-                #     ("native_recording_data", "recordings.zip",
-                #      {"ids": [recording_id]}),
-                # ):
-
-                #     output_dir: pathlib.Path = pathlib.Path(recording_output_dir) / folder
-                #     save_path: pathlib.Path = output_dir / "download.zip"
-
-                #     # If the output dir exists and is a directory
-                #     # and we do not want to overwrite it, continue
-                #     if (output_dir.exists() and output_dir.is_dir() ) and not overwrite_existing:
-                #         continue
-
-                #     # Keep the existing output until a new archive is extracted.
-                #     # The temporary folder and ZIP are cleaned up on exit.
-                #     output_dir.parent.mkdir(parents=True, exist_ok=True)
-                #     staging: str
-                #     with tempfile.TemporaryDirectory(prefix=".pupil-download-", dir=output_dir.parent) as staging:
-                #         save_path = pathlib.Path(staging) / "download.zip"
-                #         extracted_dir: pathlib.Path = pathlib.Path(staging) / "extracted"
-                #         extracted_dir.mkdir()
-
-                #         # Use the original streaming request: no network retry loop
-                #         # or additional timeout. HTTP and connection errors propagate.
-                #         recording_zip_url: str = f"{api_url}/workspaces/{workspace_id}/{endpoint}"
-                #         response: requests.Response
-                #         with requests.get(
-                #             recording_zip_url, stream=True, params=params,
-                #             headers={"api-key": api_key, "workspace_id": workspace_id},
-                #         ) as response:
-                #             response.raise_for_status()
-                #             if verbose:
-                #                 print(f"Downloading: {subject_id_num} | {activity_name} | recording {recording_number} | {folder}")
-
-                #             # Save the streamed response to the temporary ZIP,
-                #             # one MiB at a time, without loading it all into memory.
-                #             fd: BinaryIO
-                #             chunk: bytes
-                #             with save_path.open("wb") as fd:
-                #                 for chunk in response.iter_content(chunk_size=1024 * 1024):
-                #                     fd.write(chunk)
-
-                #         # Unpack the ZIP inside the temporary staging directory.
-                #         # Keep the archive's internal folders as they are.
-                #         zip_ref: zipfile.ZipFile
-                #         with zipfile.ZipFile(save_path, "r") as zip_ref:
-                #             zip_ref.extractall(extracted_dir)
-
-                #         # Replace this format's output only after extraction succeeds.
-                #         if output_dir.exists():
-                #             shutil.rmtree(output_dir)
-                #         extracted_dir.rename(output_dir)
 
     return 
 
