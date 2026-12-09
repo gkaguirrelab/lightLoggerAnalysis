@@ -323,8 +323,8 @@ for vv = 1:length(plotOrder)
 
     figure('Name', sprintf('Validation: %s', vv), ...
         'WindowStyle', 'Docked',...
-        'Position', [50+(vv-1)*100, 50+(vv-1)*100, 1600, 400]);
-    tiledlayout(1,4,"TileSpacing","compact","Padding","tight");
+        'Position', [50+(vv-1)*100, 50+(vv-1)*100, 1200, 800]);
+    tiledlayout(2,3,"TileSpacing","compact","Padding","tight");
 
     % Show the camera image
     nexttile
@@ -336,15 +336,29 @@ for vv = 1:length(plotOrder)
     axis off
     axis equal
 
-    % Show the illuminant and mean radiance spectrum
+    % Show the illuminant
     nexttile
     plot(SToWls(commonS),mean(predictedMeasIlluminants),'-k','LineWidth',2);
-    hold on
-    plot(SToWls(commonS),meanSceneRadiance,'-r','LineWidth',2);   
     ylabel('radiance [W/m^2/sr/nm]');
     xlabel('wavelength [nm]');
-    title('Scene radiance');
-    legend({'illuminant',['mean' newline 'radiance']},'Location','best');
+    title('Illuminant');
+    axis square
+
+    % Show the mean scene radiance
+    nexttile
+    plot(SToWls(commonS),meanSceneRadiance,'-k','LineWidth',2);   
+    ylabel('radiance [W/m^2/sr/nm]');
+    xlabel('wavelength [nm]');
+    title('Mean scene radiance');
+    axis square
+
+    % Show the measured radiance spectrum for a check
+    nexttile
+    wls = SToWls(commonS);
+    plot(wls(1:end-1),spectralRadiance{1,3}(1:end-1),'-r','LineWidth',2);
+    ylabel('radiance [W/m^2/sr/nm]');
+    xlabel('wavelength [nm]');
+    title('R1C3 radiance');
     axis square
 
     % Show the mean integrated radiance with true-color patches

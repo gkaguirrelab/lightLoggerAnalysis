@@ -1,4 +1,4 @@
-function rawFixed = imputePixelValues(radianceMap, bayerPattern)
+function [rawFixed, nFloor, nCeiling] = imputePixelValues(radianceMap, bayerPattern)
 % Implements a Bayesian estimation of linearized sensor values for pixels
 % at ceiling (Inf) or floor (zero). Accounts for quantization bin intervals
 % and is robust to negative sensor values. Based in part upon Zhang &
@@ -7,7 +7,11 @@ function rawFixed = imputePixelValues(radianceMap, bayerPattern)
 % Zhang X, Brainard DH. Estimation of saturated pixel values in digital
 % color imaging. Journal of the Optical Society of America A. 2004 Dec
 % 1;21(12):2301-10.
-% 
+%
+% Outputs:
+%   rawFixed - Radiance map with floor and ceiling pixels imputed.
+%   nFloor   - 1x3 vector of imputed floor pixel counts per RGB channel.
+%   nCeiling - 1x3 vector of imputed ceiling pixel counts per RGB channel.
 
 if nargin < 2 || isempty(bayerPattern)
     bayerPattern = "BGGR";
@@ -71,6 +75,9 @@ end
 % Targeted Imputation and Direct Remosaicing accounting for quantization
 % intervals
 rawFixed = radianceMap;
+nFloor = zeros(1, 3);
+nCeiling = zeros(1, 3);
+
 logFixedPixels = zeros(size(pixels));
 for c = 1:3
     colVals = pixels(:, c);
@@ -112,6 +119,8 @@ for cTarget = 1:3
 
         if isinf(valAtPixel)
             % Ceiling / Saturation imputation
+            nCeiling(cTarget) = nCeiling(cTarget) + 1;
+
             zScore = (s_log(cTarget) - muXs) / stdXs;
             zScore = real(zScore);
             if isnan(zScore), zScore = 0; end
@@ -128,6 +137,8 @@ for cTarget = 1:3
             % observed non-positive or floor value as an interval
             % constraint bounded by the measurement or lower quantization
             % threshold.
+            nFloor(cTarget) = nFloor(cTarget) + 1;
+
             boundVal = max(valAtPixel, 0);
             if boundVal == 0
                 upperBoundLog = f_log(cTarget);

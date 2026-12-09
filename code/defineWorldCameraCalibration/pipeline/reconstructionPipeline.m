@@ -1,4 +1,4 @@
-function [integratedRadianceMap, imageStages] = reconstructionPipeline(I, AGCSettings)
+function [integratedRadianceMap, imageStages, nFloor, nCeiling] = reconstructionPipeline(I, AGCSettings)
 % Convert raw camera sensor values to integrated radiance
 %
 % The IMX219 camera chip records 8 bit RAW images (obtained by a bit-shift
@@ -107,7 +107,7 @@ linearized(y >= saturationThreshold) = Inf;
 imageStages{2} = linearized;
 
 % Stage 3: Impute values for ceiling and floor pixels
-imageStages{3} = imputePixelValues(imageStages{2});
+[imageStages{3}, nFloor, nCeiling] = imputePixelValues(imageStages{2});
 
 % Stage 4: Flat fielding correction
 imageStages{4} = imageStages{3} .* correctionMap;
