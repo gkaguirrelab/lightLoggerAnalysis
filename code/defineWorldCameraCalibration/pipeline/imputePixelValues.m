@@ -1,165 +1,234 @@
-function [rawFixed, nFloor, nCeiling] = imputePixelValues(radianceMap, bayerPattern)
-% Implements a Bayesian estimation of linearized sensor values for pixels
-% at ceiling (Inf) or floor (zero). Accounts for quantization bin intervals
-% and is robust to negative sensor values. Based in part upon Zhang &
-% Brainard approach:
+function [rawFixed, nFloor, nCeiling] = imputePixelValues(radianceMap, bayerPattern, radCorrMap, linSatThresh)
+% Implements a 2-pass Bayesian estimation of linearized sensor values for
+% pixels at ceiling (Inf) or floor (<= 0) in radiometrically equalized
+% space, based on Zhang & Brainard (2004).
 %
-% Zhang X, Brainard DH. Estimation of saturated pixel values in digital
-% color imaging. Journal of the Optical Society of America A. 2004 Dec
-% 1;21(12):2301-10.
+% Inputs:
+%   radianceMap  - HxW linearized raw Bayer map (Inf = ceiling, <=0 = floor)
+%   bayerPattern - Bayer pattern string (default "BGGR")
+%   radCorrMap   - HxW radiometric equalization map (default ones)
+%   linSatThresh - Scalar linearized saturation threshold (optional)
 %
 % Outputs:
-%   rawFixed - Radiance map with floor and ceiling pixels imputed.
+%   rawFixed - Radiance map with floor and ceiling pixels imputed (in the
+%              same units as radianceMap).
 %   nFloor   - 1x3 vector of imputed floor pixel counts per RGB channel.
 %   nCeiling - 1x3 vector of imputed ceiling pixel counts per RGB channel.
 
 if nargin < 2 || isempty(bayerPattern)
     bayerPattern = "BGGR";
 end
+if nargin < 3 || isempty(radCorrMap)
+    radCorrMap = ones(size(radianceMap));
+end
+useExactCeiling = (nargin >= 4 && ~isempty(linSatThresh));
 
-% Interpolate to get cross-channel conditioning data
 [H, W] = size(radianceMap);
 [X, Y] = meshgrid(1:W, 1:H);
 [bayerIdx{1}, bayerIdx{2}, bayerIdx{3}] = returnBayerIndices(radianceMap, bayerPattern);
 
+% 1. Equalize into common radiometric units
+eqMap = radianceMap .* radCorrMap;
+eqMap(isinf(radianceMap)) = Inf;
+eqMap(radianceMap <= 0) = 0;
+
+% 2. Interpolate valid pixels to obtain cross-channel conditioning data
 rgbMap = zeros(H, W, 3);
 for c = 1:3
-    subVal = radianceMap(bayerIdx{c});
+    subVal = eqMap(bayerIdx{c});
     infMask = isinf(subVal);
-    % Robustly identify floor or negative/quantized low values
     floorMask = (subVal <= 0);
 
     workSub = subVal;
     workSub(infMask | floorMask) = NaN;
 
     validIdx = ~isnan(workSub) & (workSub > 0);
-    subX = X(bayerIdx{c}); subY = Y(bayerIdx{c});
+    subX = X(bayerIdx{c});
+    subY = Y(bayerIdx{c});
 
     if any(validIdx(:))
         F = scatteredInterpolant(subX(validIdx), subY(validIdx), workSub(validIdx), 'linear', 'nearest');
         rgbMap(:,:,c) = F(X, Y);
     end
 
-    % Restore Inf and floor/negative markers at sub-grid locations
+    % Restore Inf and floor markers at native Bayer locations
     channelGrid = rgbMap(:,:,c);
     channelGrid(bayerIdx{c}(infMask)) = Inf;
-    channelGrid(bayerIdx{c}(floorMask)) = 0; 
+    channelGrid(bayerIdx{c}(floorMask)) = 0;
     rgbMap(:,:,c) = channelGrid;
 end
 
-% Extract Prior Statistics using positive valid pixels
+% 3. Prepare log-space pixel matrix and bounds
 pixels = reshape(rgbMap, [], 3);
-validPixelsMask = all(isfinite(pixels) & pixels > 0, 2);
-if ~any(validPixelsMask)
-    validPixelsMask = all(isfinite(pixels), 2);
-    pixels(pixels <= 0) = 1e-6;
+logPixels = NaN(size(pixels));
+posMask = isfinite(pixels) & (pixels > 0);
+logPixels(posMask) = log(pixels(posMask));
+
+% Exact per-pixel ceiling map in equalized log space (or empirical fallback)
+if useExactCeiling
+    sLogMap = log(linSatThresh .* radCorrMap);
+else
+    sLogMap = zeros(H, W);
+    for c = 1:3
+        validC = pixels(posMask(:, c), c);
+        if isempty(validC)
+            sLogMap(bayerIdx{c}) = log(1.0);
+        else
+            sLogMap(bayerIdx{c}) = log(max(validC));
+        end
+    end
 end
-validPixels = pixels(validPixelsMask, :);
 
-logValid = log(validPixels);
-mu = mean(logValid, 1)';
-S = cov(logValid);
-
-s_log = zeros(3, 1); f_log = zeros(3, 1);
+% Per-channel floor bound in equalized log space
+f_log = zeros(3, 1);
 for c = 1:3
-    validC = pixels(pixels(:, c) > 0 & isfinite(pixels(:, c)), c);
+    validC = pixels(posMask(:, c), c);
     if isempty(validC)
-        s_log(c) = log(1.0);
         f_log(c) = log(1e-4);
     else
-        s_log(c) = log(max(validC));
         f_log(c) = log(max(min(validC), 1e-6));
     end
 end
 
-% Targeted Imputation and Direct Remosaicing accounting for quantization
-% intervals
+% Precompute target pixel lists per channel
+targetMaskAll = isinf(radianceMap) | (radianceMap <= 0);
+activeIdxByChannel = cell(1, 3);
+for c = 1:3
+    bayerTargetMask = false(H, W);
+    bayerTargetMask(bayerIdx{c}) = true;
+    activeIdxByChannel{c} = find(targetMaskAll & bayerTargetMask);
+end
+
+% 4. Two-pass (EM-style) Bayesian imputation
+%    Pass 1 uses Empirical Bayes shrinkage to handle asymmetric G saturation.
+%    Pass 2 re-estimates (mu, S) including Pass-1 imputed pixels to remove
+%    right-censoring bias.
+nPasses = 2;
+logWorkPixels = logPixels;
 rawFixed = radianceMap;
 nFloor = zeros(1, 3);
 nCeiling = zeros(1, 3);
 
-logFixedPixels = zeros(size(pixels));
-for c = 1:3
-    colVals = pixels(:, c);
-    posIdx = colVals > 0 & isfinite(colVals);
-    logFixedPixels(posIdx, c) = log(colVals(posIdx));
-    logFixedPixels(~posIdx, c) = NaN;
-end
+for pass = 1:nPasses
+    if pass == 1
+        priorMask = all(isfinite(logPixels), 2);
+        priorData = logPixels(priorMask, :);
+    else
+        priorMask = all(isfinite(logWorkPixels), 2);
+        priorData = logWorkPixels(priorMask, :);
+    end
 
-for cTarget = 1:3
-    targetMask = (isinf(radianceMap) | radianceMap <= 0);
-    bayerTargetMask = false(H, W);
-    bayerTargetMask(bayerIdx{cTarget}) = true;
+    if size(priorData, 1) < 10
+        mu = zeros(3, 1);
+        S = 0.5 * (0.92 * ones(3) + 0.08 * eye(3));
+    else
+        muEmp = mean(priorData, 1)';
+        SEmp = cov(priorData);
 
-    activeImputeIndices = find(targetMask & bayerTargetMask);
+        % Empirical Bayes shrinkage toward neutral, high-correlation prior
+        % in equalized radiance space
+        validFrac = mean(priorMask);
+        shrinkAlpha = 0.10; % Stronger shrinkage when few pixels are uncensored
+        w = validFrac / (validFrac + shrinkAlpha);
 
-    for pIdx = activeImputeIndices'
-        valid_k_mask = isfinite(logFixedPixels(pIdx, :));
-        valid_k_mask(cTarget) = false;
-        valid_k_cols = find(valid_k_mask);
+        mu0 = repmat(mean(muEmp), 3, 1);
+        var0 = max(mean(diag(SEmp)), 1e-4);
+        rho0 = 0.92;
+        S0 = var0 * (rho0 * ones(3) + (1 - rho0) * eye(3));
 
-        if ~isempty(valid_k_cols)
-            muK = mu(valid_k_cols);
-            SK = S(valid_k_cols, valid_k_cols);
-            SSK = S(cTarget, valid_k_cols);
-            SKInv = inv(SK + 1e-6 * eye(length(valid_k_cols)));
-            k = logFixedPixels(pIdx, valid_k_cols)';
+        mu = w * muEmp + (1 - w) * mu0;
+        S  = w * SEmp  + (1 - w) * S0;
+    end
 
-            muXs = mu(cTarget) + SSK * SKInv * (k - muK);
-            Sxs = S(cTarget, cTarget) - SSK * SKInv * SSK';
-        else
-            muXs = mu(cTarget);
-            Sxs = S(cTarget, cTarget);
+    % Perform vectorized imputation per channel
+    for cTarget = 1:3
+        activeIdx = activeIdxByChannel{cTarget};
+        if isempty(activeIdx)
+            continue;
         end
 
-        Sxs = max(Sxs, 1e-8);
-        stdXs = sqrt(Sxs);
-
-        valAtPixel = radianceMap(pIdx);
-
-        if isinf(valAtPixel)
-            % Ceiling / Saturation imputation
-            nCeiling(cTarget) = nCeiling(cTarget) + 1;
-
-            zScore = (s_log(cTarget) - muXs) / stdXs;
-            zScore = real(zScore);
-            if isnan(zScore), zScore = 0; end
-            Z = 1 - normcdf(zScore);
-
-            if Z < 1e-15
-                expectedVal_log = s_log(cTarget);
-            else
-                numeratorTerm = (stdXs / sqrt(2 * pi)) * exp(-(zScore^2) / 2);
-                expectedVal_log = muXs + numeratorTerm / Z;
-            end
-        else
-            % Floor / Negative / Quantized low value imputation. Treats the
-            % observed non-positive or floor value as an interval
-            % constraint bounded by the measurement or lower quantization
-            % threshold.
-            nFloor(cTarget) = nFloor(cTarget) + 1;
-
-            boundVal = max(valAtPixel, 0);
-            if boundVal == 0
-                upperBoundLog = f_log(cTarget);
-            else
-                upperBoundLog = log(boundVal + eps);
-            end
-
-            zScore = (upperBoundLog - muXs) / stdXs;
-            zScore = real(zScore);
-            if isnan(zScore), zScore = 0; end
-            Z = normcdf(zScore);
-
-            if Z < 1e-15
-                expectedVal_log = upperBoundLog;
-            else
-                numeratorTerm = (stdXs / sqrt(2 * pi)) * exp(-(zScore^2) / 2);
-                expectedVal_log = muXs - numeratorTerm / Z;
-            end
+        isCeil = isinf(radianceMap(activeIdx));
+        if pass == nPasses
+            nCeiling(cTarget) = sum(isCeil);
+            nFloor(cTarget)   = sum(~isCeil);
         end
 
-        rawFixed(pIdx) = exp(expectedVal_log);
+        % Group pixels by which conditioning channels are finite in logPixels
+        otherCols = setdiff(1:3, cTarget);
+        hasOther = isfinite(logPixels(activeIdx, otherCols));
+        patternCode = hasOther(:, 1) + 2 * hasOther(:, 2); % 0, 1, 2, or 3
+
+        expectedLogAll = zeros(numel(activeIdx), 1);
+
+        for code = 0:3
+            inGroup = (patternCode == code);
+            if ~any(inGroup)
+                continue;
+            end
+
+            subIdx = activeIdx(inGroup);
+            valid_k_cols = otherCols(logical([bitget(code, 1), bitget(code, 2)]));
+
+            if ~isempty(valid_k_cols)
+                muK   = mu(valid_k_cols);
+                SK    = S(valid_k_cols, valid_k_cols);
+                SSK   = S(cTarget, valid_k_cols);
+                SKInv = (SK + 1e-6 * eye(numel(valid_k_cols))) \ eye(numel(valid_k_cols));
+                kMat  = logPixels(subIdx, valid_k_cols);
+
+                muXs = mu(cTarget) + (kMat - muK') * (SKInv * SSK');
+                Sxs  = S(cTarget, cTarget) - SSK * SKInv * SSK';
+            else
+                muXs = repmat(mu(cTarget), numel(subIdx), 1);
+                Sxs  = S(cTarget, cTarget);
+            end
+
+            stdXs = sqrt(max(Sxs, 1e-8));
+            subCeil = isCeil(inGroup);
+            expLogGroup = zeros(numel(subIdx), 1);
+
+            % Ceiling (right-truncated normal expectation)
+            if any(subCeil)
+                sVals = sLogMap(subIdx(subCeil));
+                muC   = muXs(subCeil);
+                z     = real((sVals - muC) / stdXs);
+                z(isnan(z)) = 0;
+
+                % 1 - normcdf(z) computed accurately via erfc
+                Z = 0.5 * erfc(z / sqrt(2));
+                pdfTerm = (stdXs / sqrt(2 * pi)) * exp(-0.5 * (z.^2));
+
+                valC = muC + pdfTerm ./ Z;
+                valC(Z < 1e-15) = sVals(Z < 1e-15);
+                expLogGroup(subCeil) = valC;
+            end
+
+            % Floor (left-truncated normal expectation)
+            if any(~subCeil)
+                fVals = repmat(f_log(cTarget), sum(~subCeil), 1);
+                muF   = muXs(~subCeil);
+                z     = real((fVals - muF) / stdXs);
+                z(isnan(z)) = 0;
+
+                % normcdf(z) computed accurately via erfc
+                Z = 0.5 * erfc(-z / sqrt(2));
+                pdfTerm = (stdXs / sqrt(2 * pi)) * exp(-0.5 * (z.^2));
+
+                valF = muF - pdfTerm ./ Z;
+                valF(Z < 1e-15) = fVals(Z < 1e-15);
+                expLogGroup(~subCeil) = valF;
+            end
+
+            expectedLogAll(inGroup) = expLogGroup;
+        end
+
+        % Update working log matrix for Pass 2 prior re-estimation
+        logWorkPixels(activeIdx, cTarget) = expectedLogAll;
+
+        % On final pass, convert imputed values back to raw linearized units
+        if pass == nPasses
+            rawFixed(activeIdx) = exp(expectedLogAll) ./ radCorrMap(activeIdx);
+        end
     end
 end
 end
