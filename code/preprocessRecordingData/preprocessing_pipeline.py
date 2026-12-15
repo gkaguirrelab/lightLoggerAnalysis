@@ -6623,6 +6623,521 @@ def _extract_num_from_id(subject_id: str) -> int:
     return int(re.search(r"\d+", subject_id).group())
 
 
+
+def splice_recordings(recording_paths: list[str], splice_times_gka: list[float], output_path: str,
+                      overwrite_existing: bool=False) -> None:
+    """Splice processed recordings in order, keeping all samples and masking invalid measurements.
+
+    Args:
+        recording_paths: Two or more processedFull.hdf5 files or two or more
+            processedLight.hdf5 files, in the order they should be joined.
+        splice_times_gka: First valid time in GKA seconds for each recording after
+            the first. Entry i uses the original clock of recording_paths[i + 1].
+        output_path: Path to the combined .hdf5 file.
+        overwrite_existing: Replace a completed output. Incomplete outputs are rebuilt.
+
+    Returns:
+        None. Writes the following layout to output_path. M is the total number of
+        minispectrometer readings and W is the total number of GKA world frames.
+        Each Neon stream has its own sample count. Light files omit all three
+        frame arrays.
+
+        output_path  [attribute: completed]
+        |-- gkaMinispect/
+        |   |-- timestamps                       (M,) GKA seconds
+        |   |-- data/
+        |   |   |-- counts                       (M, channels)
+        |   |   |-- illuminance/
+        |   |   |   |-- lux                      (M,)
+        |   |   |   `-- melanopicEdi             (M,)
+        |   |   |-- spectrum/
+        |   |   |   |-- radiance                 (M, wavelengths)
+        |   |   |   `-- S                        (3,) start nm, step nm, wavelength count
+        |   |   `-- fit/
+        |   |       |-- fVal                     (M,)
+        |   |       `-- fitErrors                (M, 10)
+        |   `-- metadata/
+        |       |-- meanCameraRgb                (M, 3)
+        |       |-- worldFrameIndexBounds        (M, 2) combined world rows [start, stop)
+        |       |-- worldFrameCounts             (M,)
+        |       |-- msReadingBounds              (M, 2) GKA seconds
+        |       `-- ...                          fixed calibration and fit settings
+        |-- gkaWorld/
+        |   |-- agcSettings/
+        |   |   |-- timestamps                   (W,) GKA seconds
+        |   |   |-- analogGain                   (W,)
+        |   |   |-- digitalGain                  (W,)
+        |   |   `-- exposure                     (W,)
+        |   |-- data/
+        |   |   |-- frames                       (W, azimuth, elevation, channel) full only
+        |   |   |-- averageFrames                (W, 3)
+        |   |   |-- coneWeights                  (W, 3)
+        |   |   |-- sceneIlluminance             (W,) lux
+        |   |   |-- nFloor                       (W, 3)
+        |   |   `-- nCeiling                     (W, 3)
+        |   `-- metadata/                        camera settings and calibration
+        |-- neonEye/
+        |   |-- frames                           (frame, height, width, 3) full only
+        |   |-- data/
+        |   |   |-- raw/
+        |   |   |   |-- 3dEyeStates
+        |   |   |   |-- gaze
+        |   |   |   |-- blinks
+        |   |   |   `-- imu
+        |   |   |-- mapper/
+        |   |   |   |-- alternativeCameraTimestamps
+        |   |   |   `-- alternativeCameraGaze
+        |   |   `-- cleaned
+        |   `-- metadata/
+        |       |-- gkaTime/                     mirrors the tables under neonEye/data/
+        |       |-- raw                          empty array
+        |       `-- cleaned/
+        |           |-- egocentricMapping/
+        |           `-- eyeCleaning/
+        `-- neonWorld/
+            |-- data/frames                      (frame, height, width, 3) full only
+            `-- metadata/gkaTime                 one GKA timestamp per world frame
+
+    Raises:
+        AssertionError: The inputs fail validation, either recording is marked
+            incomplete or a timeline used to find the shared end has no finite timestamps.
+        ValueError: The output aliases an input, a splice starts after the shared
+            end, or the recordings are incompatible.
+
+    Notes:
+        For each recording except the last, the earliest of the sensors' last
+        finite timestamps sets the shared end. Both cutoffs are inclusive.
+        Each blink has a start and end time, both of which must be in range.
+
+        Measurements and video pixels outside the valid interval become NaN.
+        Neon video frames are stored as float32 so they can hold NaN.
+        IDs and native Neon timestamps are preserved. All GKA times in the next
+        recording are shifted by the preceding shared end on the combined clock.
+        For example, if A ends at 100 s, B's 20 s sample appears at 120 s.
+        Fixed metadata comes from the first recording.
+    """
+
+
+    # Firstly, let's apply some validity checks to the input
+
+    # We need at least two recordings to splice them together 
+    assert len(recording_paths) > 1, f"Expected at least two recordings, got {len(recording_paths)} with {recording_paths=}"
+
+    # If we have to 2 recordings, we need exactly 1 splice time. Therefore, if we have 
+    # N recordings, we need N - 1 splice times
+    assert len(splice_times_gka) == len(recording_paths) - 1, (
+        f"Expected {len(recording_paths) - 1} splice times for {len(recording_paths)} recordings, "
+        f"got {len(splice_times_gka)} with {splice_times_gka=}"
+    )
+
+    # The output file must be a .hdf5 path
+    assert output_path.endswith(".hdf5"), f"Output path must end in .hdf5, got {output_path=}"
+
+    # Ensure that all of the times are finite
+    assert np.all(np.isfinite(splice_times_gka)), f"Splice times must be finite, got {splice_times_gka=}"
+
+    # Ensure that the output path is not any of the inputs
+    for i, path in enumerate(recording_paths):
+        if os.path.exists(output_path) and os.path.samefile(output_path, path):
+            raise ValueError(f"{output_path=} points to the same file as recording_paths[{i}]={path!r}")
+
+    # Skip this file if the output exists and is completed 
+    if not overwrite_existing and os.path.isfile(output_path):
+
+        # Check to see if the completed flag is True. If the file exists 
+        # and it's not, we will just regenerate anyway
+        with h5py.File(output_path, "r") as existing_output:
+            if existing_output.attrs.get("completed", False):
+                return
+
+    # The first recording has no start cutoff or time offset.
+    start_time_gka: float = -np.inf
+    time_offset: float = 0.0
+
+    # Finish writing the new file before replacing an existing recording.
+    output_dir: str = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # Open a temporary directory to do work in before copying 
+    # the output to the output path
+    desktop: pathlib.Path = pathlib.Path.home() / "Desktop"
+    desktop.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=desktop) as temp_dir:
+
+        # Let's get the path to the temporary hdf5 file and open it
+        temp_splices_path: str = os.path.join(temp_dir, "spliced.hdf5")
+        with h5py.File(temp_splices_path, "w") as temp_spliced_file:
+            temp_spliced_file.attrs["completed"] = False
+
+            # Iterate through the recordings to splice together 
+            # and their associated splice times 
+            for i in range(len(recording_paths) - 1):
+                
+                with (
+                    h5py.File(recording_paths[i], "r") as recording_a,
+                    h5py.File(recording_paths[i + 1], "r") as recording_b,
+                ):
+                    # Check both recordings before we splice any data from this pair.
+                    assert recording_a.attrs.get("completed", True), f"Incomplete recording: {recording_a.filename}"
+                    assert recording_b.attrs.get("completed", True), f"Incomplete recording: {recording_b.filename}"
+
+                    splice_time_gka: float = splice_times_gka[i]
+
+                    # Get the last valid timestamp from each sensor in A. Each
+                    # Neon eye table has its own vector, including blink start/end pairs.
+                    timestamp_paths: list[str] = [
+                        "gkaMinispect/timestamps", "gkaWorld/agcSettings/timestamps", "neonWorld/metadata/gkaTime"
+                    ]
+
+                    # .visit() walks through every group and dataset under gkaTime,
+                    # calling eye_paths.append(name) for each relative path it finds.
+                    # This collects names like "raw" and "raw/gaze" without reading the timestamps.
+                    eye_paths: list[str] = []
+                    recording_a["neonEye/metadata/gkaTime"].visit(eye_paths.append)
+
+                    # Keep only the datasets (e.g. "raw/gaze") since groups like "raw"
+                    # don't contain timestamp values of their own.
+                    for name in eye_paths:
+                        path: str = f"neonEye/metadata/gkaTime/{name}"
+                        if isinstance(recording_a[path], h5py.Dataset):
+                            timestamp_paths.append(path)
+
+                    # Let's not get the last timestamp from each of the sensors
+                    last_times_gka: list[float] = []
+                    for path in timestamp_paths:
+                        timestamps: np.ndarray = recording_a[path][:]
+                        valid_times: np.ndarray = timestamps[np.isfinite(timestamps)]
+                        assert valid_times.size > 0, f"No finite timestamps in {path} in {recording_a.filename}"
+                        
+                        last_times_gka.append(float(valid_times[-1]))
+
+                    # Everything after the earliest of these times is invalid in A.
+                    end_time_gka: float = min(last_times_gka)
+                    if start_time_gka > end_time_gka:
+                        raise ValueError(f"Splice time exceeds the shared end of {recording_a.filename}")
+
+                    _append_recording_to_spliced_file(recording_a, temp_spliced_file, start_time_gka, end_time_gka, time_offset)
+
+                    # Mask everything before the splice time in B and add A's
+                    # last shared time to B's GKA timestamps.
+                    start_time_gka = splice_time_gka
+                    time_offset += end_time_gka
+
+                    # If there is another splice, B becomes A on the next pass.
+                    # Wait until then to find its end time and write it once.
+                    if i + 1 < len(splice_times_gka):
+                        continue
+
+                    # The final recording has no end cutoff.
+                    _append_recording_to_spliced_file(recording_b, temp_spliced_file, start_time_gka, np.inf, time_offset)
+
+            # Mark the processing as complete
+            temp_spliced_file.attrs["completed"] = True
+
+        # Move the temporary file to the output location
+        shutil.move(temp_splices_path, output_path)
+
+
+    return
+
+
+def _append_recording_to_spliced_file(recording: h5py.File, temp_spliced_file: h5py.File,
+                                      start_time_gka: float, end_time_gka: float, time_offset: float) -> None:
+    """Append one processed recording to the spliced file, masking measurements outside the valid interval.
+
+    Args:
+        recording: Open processedFull.hdf5 or processedLight.hdf5 file to read from.
+        temp_spliced_file: Open HDF5 file containing the recordings spliced so far.
+        start_time_gka: First valid time in the recording's original GKA seconds.
+            Use -np.inf for the first recording.
+        end_time_gka: Last valid time in the recording's original GKA seconds.
+            Use np.inf for the final recording.
+        time_offset: Seconds to add to the original GKA times to place them on
+            the combined timeline.
+
+    Returns:
+        None. Appends rows to temp_spliced_file using the layout in splice_recordings.
+
+    Raises:
+        ValueError: Video frames, wavelength sampling or measurement types are incompatible.
+
+    Notes:
+        Both endpoints are inclusive. Keep all timestamps and frame positions.
+        Mask invalid measurements and all pixels in invalid frames with NaN.
+        Native Neon timestamps and IDs are unchanged.
+        Fixed settings come from the first recording. The caller marks the file
+        completed after the final recording has been appended.
+    """
+
+    # Let's get the paths to the timestamp datasets
+    world_time_path: str = "gkaWorld/agcSettings/timestamps"
+    ms_time_path: str = "gkaMinispect/timestamps"
+    neon_world_time_path: str = "neonWorld/metadata/gkaTime"
+    sampling_path: str = "gkaMinispect/data/spectrum/S"
+
+    # Match each measurement to the GKA timestamps used to mask its rows.
+    measurement_timestamps: dict[str, str] = {
+        # NOTE: For now, assume eye frame i corresponds to 3D eye state i.
+        # In FLIC_0020/walkIndoor/2/processedFull.hdf5, I found 68,736 eye
+        # frames but only 68,665 GKA timestamps for both 3dEyeStates and gaze.
+        # We still need to check the native eye camera timestamps to determine
+        # where those 71 unmatched frames occur.
+        "neonEye/frames": "neonEye/metadata/gkaTime/raw/3dEyeStates",
+        "neonWorld/data/frames": neon_world_time_path,
+        "gkaWorld/data/frames": world_time_path,
+
+        # GKA world camera measurements and per-frame settings
+        "gkaWorld/data/averageFrames": world_time_path,
+        "gkaWorld/data/coneWeights": world_time_path,
+        "gkaWorld/data/sceneIlluminance": world_time_path,
+        "gkaWorld/data/nFloor": world_time_path,
+        "gkaWorld/data/nCeiling": world_time_path,
+        "gkaWorld/agcSettings/analogGain": world_time_path,
+        "gkaWorld/agcSettings/digitalGain": world_time_path,
+        "gkaWorld/agcSettings/exposure": world_time_path,
+
+        # Minispectrometer measurements and per-reading metadata
+        "gkaMinispect/data/counts": ms_time_path,
+        "gkaMinispect/data/illuminance/lux": ms_time_path,
+        "gkaMinispect/data/illuminance/melanopicEdi": ms_time_path,
+        "gkaMinispect/data/spectrum/radiance": ms_time_path,
+        "gkaMinispect/data/fit/fVal": ms_time_path,
+        "gkaMinispect/data/fit/fitErrors": ms_time_path,
+        "gkaMinispect/metadata/meanCameraRgb": ms_time_path,
+        "gkaMinispect/metadata/worldFrameCounts": ms_time_path,
+        "gkaMinispect/metadata/worldFrameIndexBounds": ms_time_path,
+
+        # Each Neon eye table has its own timestamp vector
+        "neonEye/data/raw/3dEyeStates": "neonEye/metadata/gkaTime/raw/3dEyeStates",
+        "neonEye/data/raw/gaze": "neonEye/metadata/gkaTime/raw/gaze",
+        "neonEye/data/raw/blinks": "neonEye/metadata/gkaTime/raw/blinks",
+        "neonEye/data/raw/imu": "neonEye/metadata/gkaTime/raw/imu",
+        "neonEye/data/mapper/alternativeCameraTimestamps": "neonEye/metadata/gkaTime/mapper/alternativeCameraTimestamps",
+        "neonEye/data/mapper/alternativeCameraGaze": "neonEye/metadata/gkaTime/mapper/alternativeCameraGaze",
+        "neonEye/data/cleaned": "neonEye/metadata/gkaTime/cleaned",
+    }
+
+    # Collect the GKA timestamp paths used by the measurements above.
+    timestamp_paths: set[str] = set(measurement_timestamps.values())
+
+    # No measurement uses msReadingBounds as its timestamp vector, but we
+    # still need to shift the start and end times of each MS reading.
+    timestamp_paths.add("gkaMinispect/metadata/msReadingBounds")
+
+    # .visit() adds each group and dataset path to the list without reading its contents.
+    paths: list[str] = []
+    recording.visit(paths.append)
+
+    # Copy the first recording's file attributes here. The dataset loop below
+    # also keeps the first copy of the following metadata:
+    #   gkaWorld/metadata: dark signal, radiometric correction map and RGB to LMS matrix
+    #   gkaMinispect/metadata: spectrum estimator, baseAlpha, beta and solver tolerance
+    #   neonEye/metadata/cleaned/egocentricMapping/settings: image matcher, optical flow
+    #       algorithm and how often to refresh the mapping from Neon to GKA world frames
+    #   neonEye/metadata/cleaned/eyeCleaning: pupil diameter limits, blink padding,
+    #       gaze spike threshold and maximum gaps to interpolate
+    #
+    # Mapping input paths, alignment offsets and correlations also describe only
+    # the first recording. We append per-frame gain and exposure from every recording.
+    if len(temp_spliced_file) == 0:
+        temp_spliced_file.attrs.update(recording.attrs)
+        temp_spliced_file.attrs["completed"] = False
+
+    else:
+        # Did we save the same camera videos in both recordings? Full files
+        # have all three frame datasets and light files have none.
+        frame_paths: tuple[str, ...] = ("gkaWorld/data/frames", "neonWorld/data/frames", "neonEye/frames")
+
+        for frame_path in frame_paths:
+            if frame_path in temp_spliced_file and frame_path not in recording:
+                raise ValueError(f"The spliced file contains {frame_path}, but {recording.filename} is missing it.")
+
+            if frame_path in recording and frame_path not in temp_spliced_file:
+                raise ValueError(f"{recording.filename} contains {frame_path}, but the spliced file is missing it.")
+
+        # Does each column of the MS radiance array represent the same wavelength?
+        # For example, two spectra can both have 801 columns but start at different
+        # wavelengths. The spliced file uses the first recording's S for every row.
+        if sampling_path in temp_spliced_file:
+            expected_sampling: np.ndarray = temp_spliced_file[sampling_path][:]
+            recording_sampling: np.ndarray = recording[sampling_path][:]
+
+            if not np.array_equal(recording_sampling, expected_sampling):
+                raise ValueError(
+                    f"MS wavelength mismatch in {recording.filename}. "
+                    f"Expected [start nm, step nm, wavelength count] = {expected_sampling.tolist()}, "
+                    f"got {recording_sampling.tolist()}."
+                )
+
+    # Count the world frames already in the spliced file before adding this recording.
+    num_existing_world_frames: int = len(temp_spliced_file.get(world_time_path, []))
+
+    # Iterate over the groups and datasets once.
+    for path in paths:
+        item: h5py.Group | h5py.Dataset = recording[path]
+
+        # We continue because groups are containers. The datasets within each
+        # group will be processed separately in subsequent iterations.
+        if isinstance(item, h5py.Group):
+            if path not in temp_spliced_file:
+                temp_spliced_file.create_group(path).attrs.update(item.attrs)
+            continue
+
+        # If the dataset is a timestamp dataset, 
+        # we just need to add the timeoffset to it
+        if path in timestamp_paths:
+            shifted_timestamps: np.ndarray = item[:] + time_offset
+            _append_spliced_rows(temp_spliced_file, item, shifted_timestamps)
+            continue
+
+        # S describes the wavelengths shared by all spectra in the spliced file.
+        is_wavelength_sampling: bool = path == sampling_path
+
+        # We only need to save constant metadata, like the camera's RGB to LMS
+        # matrix, once. Other metadata, like meanCameraRgb, has one row per
+        # MS reading, so we append those rows below.
+        is_const_metadata: bool = "/metadata/" in path and path not in measurement_timestamps
+
+        # Keep the first copy we encounter and skip this path in later recordings.
+        if is_wavelength_sampling or is_const_metadata:
+            if path not in temp_spliced_file:
+                recording.copy(path, temp_spliced_file, name=path)
+            continue
+
+        # Every remaining measurement needs a timestamp vector in this recording.
+        assert path in measurement_timestamps, f"No timestamp mapping for {path} in {recording.filename}"
+        time_path: str = measurement_timestamps[path]
+        assert time_path in recording, f"Missing {time_path} for {path} in {recording.filename}"
+
+        # Read the original timestamps directly from the recording. This works
+        # even if we haven't copied the timestamp vector to the spliced file yet.
+        timestamps: np.ndarray = recording[time_path][:]
+        invalid_timestamps: np.ndarray = (
+            ~np.isfinite(timestamps) | (timestamps < start_time_gka) | (timestamps > end_time_gka)
+        )
+
+        # Mask a blink if either its start or end time falls outside the interval.
+        if invalid_timestamps.ndim == 2:
+            invalid_timestamps = invalid_timestamps.any(axis=1)
+
+        # Mask video frames in batches so we don't load a whole video into memory.
+        if path.endswith("/frames"):
+            _append_spliced_frames(temp_spliced_file, item, invalid_timestamps)
+            continue
+
+        # Mask the measurements and append all rows in their original order.
+        if item.dtype.names:
+            values: np.ndarray = _mask_neon_eye_measurements(item[:], invalid_timestamps)
+        else:
+            values = item[:].astype(float, copy=False)
+
+            # MS frame indices refer to the combined world video.
+            if path == "gkaMinispect/metadata/worldFrameIndexBounds":
+                values += num_existing_world_frames
+
+            values[invalid_timestamps] = np.nan
+
+        _append_spliced_rows(temp_spliced_file, item, values)
+
+
+def _mask_neon_eye_measurements(table: np.ndarray, invalid_timestamps: np.ndarray) -> np.ndarray:
+    """Mask numeric eye measurements while preserving timestamps, IDs and text."""
+
+    # Keep nanosecond timestamps as integers so we don't lose precision.
+    # Only measurement columns need to accept NaN.
+    measurement_fields: list[str] = []
+    field_types: dict[str, np.dtype] = {}
+    for name in table.dtype.names:
+        field_types[name] = table.dtype[name]
+        if name in ("timeS", "timestampNs") or name.endswith(("Id", "TimestampNs")):
+            continue
+
+        if table.dtype[name].kind in "biuf":
+            measurement_fields.append(name)
+            field_types[name] = np.dtype(float)
+
+    table = table.astype(np.dtype(list(field_types.items())), copy=False)
+    for field in measurement_fields:
+        table[field][invalid_timestamps] = np.nan
+
+    return table
+
+
+def _append_spliced_frames(output: h5py.File, source: h5py.Dataset, invalid_timestamps: np.ndarray) -> None:
+    """Append the video in frame order, leaving every pixel of invalid frames at NaN."""
+
+    path: str = source.name
+    if path == "/neonEye/frames":
+        # Under the temporary one-to-one assumption, ignore extra eye states
+        # and mask any trailing frames for which we have no timestamp.
+        invalid_timestamps = invalid_timestamps[:len(source)]
+        num_unmatched_frames: int = len(source) - len(invalid_timestamps)
+        invalid_timestamps = np.pad(invalid_timestamps, (0, num_unmatched_frames), constant_values=True)
+    elif len(source) != len(invalid_timestamps):
+        raise ValueError(f"{path} has {len(source)} frames and {len(invalid_timestamps)} timestamps in {source.file.filename}")
+
+    # Neon stores uint8 pixels. float32 represents every uint8 value exactly
+    # and lets us store NaN. Keep the GKA camera's original float64 precision.
+    frame_dtype: np.dtype = np.result_type(source.dtype, np.float32)
+    if path not in output:
+        frames: h5py.Dataset = output.create_dataset(
+            path, shape=(0, *source.shape[1:]), maxshape=(None, *source.shape[1:]),
+            dtype=frame_dtype, fillvalue=np.nan, chunks=(1, *source.shape[1:]),
+            compression=source.compression, compression_opts=source.compression_opts, shuffle=source.shuffle,
+        )
+        frames.attrs.update(source.attrs)
+
+    frames = output[path]
+    if frames.shape[1:] != source.shape[1:] or frames.dtype != frame_dtype:
+        raise ValueError(f"Incompatible video frames at {path} in {source.file.filename}")
+
+    # Reserve one row per frame. Entirely invalid batches already read as NaN.
+    first_frame: int = len(frames)
+    frames.resize(first_frame + len(source), axis=0)
+    batch_size: int = source.chunks[0] if source.chunks else 1
+    for start in range(0, len(source), batch_size):
+        stop: int = min(start + batch_size, len(source))
+        invalid_frames: np.ndarray = invalid_timestamps[start:stop]
+        if invalid_frames.all():
+            continue
+
+        batch: np.ndarray = source[start:stop].astype(frame_dtype, copy=False)
+        batch[invalid_frames] = np.nan
+        frames[first_frame + start:first_frame + stop] = batch
+
+
+def _append_spliced_rows(output: h5py.File, source: h5py.Dataset, values: np.ndarray) -> None:
+    """Append timestamps or measurements along the first axis."""
+
+    path: str = source.name
+
+    # Empty blink exports can have text columns in place of numbers. Use the
+    # first nonempty table to establish the column types.
+    if path in output and len(output[path]) == 0 and len(values) > 0:
+        del output[path]
+
+    # Allow the number of samples to grow without changing the other dimensions.
+    if path not in output:
+        dataset: h5py.Dataset = output.create_dataset(
+            path, shape=(0, *values.shape[1:]), maxshape=(None, *values.shape[1:]),
+            dtype=values.dtype, chunks=True,
+            compression=source.compression, compression_opts=source.compression_opts, shuffle=source.shuffle,
+        )
+        dataset.attrs.update(source.attrs)
+
+    if len(values) == 0:
+        return
+
+    dataset = output[path]
+    if dataset.shape[1:] != values.shape[1:] or not np.can_cast(values.dtype, dataset.dtype, casting="safe"):
+        raise ValueError(f"Incompatible data at {path} in {source.file.filename}")
+
+    # Reserve space for this recording, then fill only the new rows.
+    first_row: int = len(dataset)
+    dataset.resize(first_row + len(values), axis=0)
+    dataset[first_row:] = values
+
+
 def main():
     """Run the command-line entry point."""
     # The notebook calls the functions above directly. Running this file as
