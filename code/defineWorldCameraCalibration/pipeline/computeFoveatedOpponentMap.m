@@ -1,7 +1,9 @@
 function [postRecepMap, coneWeights, AzGrid, ElGrid, cameraIllumLux] = computeFoveatedOpponentMap(integratedRadianceMap, options)
 % COMPUTEFOVEATEDOPPONENTMAP Converts an integrated RGB radiance map into a 
 % foveated, post-receptoral opponent channel map using a uniform RGB-to-LMS 
-% conversion based on 2-degree cone fundamentals. Also computes mean scene luminance.
+% conversion based on 2-degree cone fundamentals. Applies a 3D spherical 
+% rotation following Listing's Law to center the visual field on gaze.
+% Also computes mean scene luminance.
 %
 % Inputs:
 %   integratedRadianceMap - H x W x 3 matrix of RGB radiance
@@ -17,7 +19,7 @@ function [postRecepMap, coneWeights, AzGrid, ElGrid, cameraIllumLux] = computeFo
 %   postRecepMap        - Resampled post-receptoral opponent channels (Ach, RG, BY)
 %   coneWeights         - The effective [wL, wM, wS] weights used
 %   AzGrid, ElGrid      - The visual angle coordinate grids
-%   sceneIlluminanceLux - The illuminance
+%   cameraIllumLux      - The illuminance
 
 arguments
     integratedRadianceMap (:,:,3) double
@@ -63,10 +65,10 @@ cameraIllumLux = mean(fullLuminanceFlat,'omitnan')*pi;
 % Get the image dimensions and handle default gaze
 [H_native, W_native, ~] = size(integratedRadianceMap);
 if isnan(options.gazeX)
-    options.gazeX = H_native / 2;
+    options.gazeX = W_native / 2;
 end
 if isnan(options.gazeY)
-    options.gazeY = W_native / 2;
+    options.gazeY = H_native / 2;
 end
 
 gx = max(1, min(W_native, options.gazeX));
@@ -78,8 +80,32 @@ gy = max(1, min(H_native, options.gazeY));
 gazeAz = interp2(nativeAzimuthMap, gx, gy, 'linear');
 gazeEl = interp2(nativeElevationMap, gx, gy, 'linear');
 
-QueryAz = AzGrid + gazeAz;
-QueryEl = ElGrid + gazeEl;
+% Convert gaze-centered (AzGrid, ElGrid) to 3D unit vectors
+% Coordinate convention: +Z forward (Az=0, El=0), +X right (+Az), +Y up (+El)
+cosEl = cosd(ElGrid);
+xGaze = cosEl .* sind(AzGrid);
+yGaze = sind(ElGrid);
+zGaze = cosEl .* cosd(AzGrid);
+
+% Listing's Law rotation: shortest-arc rotation from [0; 0; 1] to gazeVec
+% Rotation axis lies strictly in Listing's plane (the xy-plane)
+gx_vec = cosd(gazeEl) * sind(gazeAz);
+gy_vec = sind(gazeEl);
+gz_vec = cosd(gazeEl) * cosd(gazeAz);
+
+% Skew-symmetric cross-product matrix for v = [0; 0; 1] x gazeVec
+K = [  0,       0,      gx_vec;
+       0,       0,      gy_vec;
+     -gx_vec, -gy_vec,  0     ];
+
+R = eye(3) + K + (K * K) / (1 + gz_vec);
+
+% Transform gaze-centered unit vectors into native camera-frame (Az, El)
+gazeVecs = [xGaze(:)'; yGaze(:)'; zGaze(:)'];
+camVecs = R * gazeVecs;
+
+QueryAz = reshape(atan2d(camVecs(1, :), camVecs(3, :)), outH, outW);
+QueryEl = reshape(asind(max(-1, min(1, camVecs(2, :)))), outH, outW);
 
 % Resample camera radiance to visual angle coordinates
 resampledRadiance = zeros(outH, outW, 3);
