@@ -61,7 +61,6 @@ after regenerating the calibration files.
 | `WORLD_INTEGRATED_RADIANCE_CALIBRATION` | Contents of `derived/cameraScoreToIntegratedRadiance.mat`. |
 | `WORLD_AGC_TO_RADIANCE_P` | Polynomial coefficients mapping log10 camera score to log10 mean integrated radiance. |
 | `WORLD_MEAN_SPATIAL_CORRECTIONS` | Product of the harmonic means of the fielding and RGB maps. This scales the linearized AGC set point. |
-| `WORLD_TRIANGULATION_SHEAR` | Small affine coordinate shear used by SciPy interpolation to resolve ties on the regular Bayer grid. It is an implementation setting, not a measured calibration. |
 
 The current reconstruction adds 0.375 counts before dark subtraction, preserves
 negative linearized counts, and imputes non-positive or infinite samples before
@@ -72,11 +71,11 @@ radiance in W/m²/sr. See `pipeline/reconstructionPipeline.m` for the reference
 calculation and `definePipelineParameters/defineAGCToIntegratedRadianceViaMacbeth.m`
 for the current radiance calibration.
 
-The affine shear preserves interpolation weights within a given triangle, but
-MATLAB and SciPy can still choose different triangles around missing samples
-and make different boundary choices. See
-`validation/validatePythonReconstructionPipeline.ipynb` for measured agreement
-and its limits; the shear does not guarantee exact parity for every image.
+When several Bayer sites lie on the same circle, the choice of diagonal
+affects the interpolated color. Imputation and demosaicing use the same
+corner ordering to match MATLAB, including around missing samples.
+See `validation/validatePythonReconstructionPipeline.ipynb` for the stage
+comparisons and the off-center gaze and ocular torsion checks.
 
 
 ### Saving and displaying Python reconstruction stages

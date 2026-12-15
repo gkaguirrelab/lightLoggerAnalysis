@@ -208,6 +208,7 @@ def _process_raw_world_helper(
     verbose: bool = False,
     n_workers: int = world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int = world_util.WORLD_DEMOSAIC_WORKERS,
+    torsion_deg: np.ndarray | None = None,
 ) -> None:
     """Transform the full world recording into one compressed native HDF5 file.
 
@@ -219,6 +220,8 @@ def _process_raw_world_helper(
         age: Optional participant age forwarded to the transformation, currently unused.
         gaze_xy_px: One row of one-based camera pixel X/Y coordinates per world frame
             in the full recording, in chunk and frame order.
+        torsion_deg: One ocular torsion angle in degrees per world frame, in
+            the same order as gaze. None uses zero torsion throughout.
         chunk_range: Zero-based (start, stop) chunk indices; stop is exclusive.
             None means the beginning/end. The range must cover all world chunks.
         overwrite_existing: Replace the entire output file when True. Otherwise,
@@ -238,7 +241,8 @@ def _process_raw_world_helper(
         |   |-- averageFrames                 (N, 3) spatial RGB means
         |   |-- coneWeights                   (N, 3)
         |   |-- sceneIlluminance              (N,) lux
-        |   `-- numDarkAndSaturatedPixels  (N, 2) raw dark and saturated counts
+        |   |-- nFloor                        (N, 3) imputed floor counts in RGB order
+        |   `-- nCeiling                      (N, 3) imputed ceiling counts in RGB order
         |-- agcSettings/
         |   |-- analogGain                          (N,) analog gain
         |   |-- digitalGain                          (N,) digital gain
@@ -248,8 +252,7 @@ def _process_raw_world_helper(
             |-- fps                            scalar from config.pkl
             `-- ...                            calibration and settings from chunk zero
 
-        Frames retain float64 precision, signed values and NaNs. Dark pixels are
-        counted at or below the calibrated dark threshold and saturated pixels at or above 255.
+        Frames retain float64 precision, signed values and NaNs.
 
     Raises:
         AssertionError: World metadata has neither 4 legacy nor 6 modern columns,
@@ -274,12 +277,6 @@ def _process_raw_world_helper(
     if not np.isfinite(world_fps) or world_fps <= 0:
         raise ValueError("World camera FPS in config.pkl must be finite and positive.")
 
-    # Load the floor value for pixel values that we calculated (the DarkSignal)
-    dark_threshold: float = float(scipy.io.loadmat(
-        light_logger_analysis_path / "derived" / "darkSignal.mat"
-    )["darkSignal"].item())
-    assert np.isfinite(dark_threshold), f"Dark threshold must be finite; got {dark_threshold}."
-
     # Count all frames in the recording without loading the frame buffers into memory.
     total_frames: int = sum(len(np.load(path, mmap_mode="r")) for _, path in files)
 
@@ -289,6 +286,11 @@ def _process_raw_world_helper(
         raise ValueError(
             f"Expected gaze shape {(total_frames, 2)} for the full world recording, got {gaze.shape}."
         )
+
+    # Slice torsion and gaze together below so the angles stay aligned across chunks.
+    torsion: np.ndarray = np.zeros(total_frames) if torsion_deg is None else np.asarray(torsion_deg, dtype=float)
+    if torsion.shape != (total_frames,):
+        raise ValueError(f"Expected one torsion angle per world frame, got {torsion.shape} for {total_frames} frames.")
 
     # TODO: Select the corresponding gaze rows when processing a subset of the world chunks.
     start_chunk, end_chunk = chunk_range
@@ -381,24 +383,18 @@ def _process_raw_world_helper(
                     "exposure": metadata_buffer[:, exposure_idx],
                 }
 
-                # Count raw Bayer pixels before the pipeline can modify their values.
                 assert frame_buffer.ndim == 3, (
                     f"Raw Bayer frames must have shape (N, height, width); got {frame_buffer.shape}."
                 )
 
-                # Let's now count the the number of dark and saturated pixels per frame
-                dark_and_saturated_counts: np.ndarray = np.zeros((len(frame_buffer), 2), dtype=np.int64)
-                for frame_index, frame in enumerate(frame_buffer):
-                    # One coordinate entry per matching raw pixel: dark first, saturated second.
-                    dark_and_saturated_counts[frame_index, 0] = len(np.where(frame <= dark_threshold)[0])
-                    dark_and_saturated_counts[frame_index, 1] = len(np.where(frame >= 255)[0])
-
                 # Pass the aligned gaze rows with this frame buffer so the opponent maps
                 # are centered on the corresponding gaze position for each world frame.
-                chunk_gaze: np.ndarray = gaze[frames_written:frames_written + len(frame_buffer)]
+                frame_slice: slice = slice(frames_written, frames_written + len(frame_buffer))
+                chunk_gaze: np.ndarray = gaze[frame_slice]
                 
                 data_and_processing_metadata: dict[str, object] = world_util.world_transformation_pipeline(
                     frame_buffer, agc_settings, chunk_gaze, age, n_workers=n_workers, demosaic_pool=demosaic_pool,
+                    torsion_deg=torsion[frame_slice],
                 )
                 
                 transformed_data: np.ndarray = data_and_processing_metadata["data"]
@@ -476,20 +472,20 @@ def _process_raw_world_helper(
                 averages_dataset.resize(end_frame, axis=0)
                 averages_dataset[frames_written:end_frame] = mean_rgb
 
-                # Append dark then saturated counts in the same frame order as the maps.
-                if "numDarkAndSaturatedPixels" not in data_group:
-                    counts_dataset: h5py.Dataset = data_group.create_dataset(
-                        "numDarkAndSaturatedPixels", shape=(0, 2), maxshape=(None, 2),
-                        chunks=True, dtype=np.int64,
-                        compression="gzip", compression_opts=4, shuffle=True,
-                    )
-                    counts_dataset.attrs["columns"] = ["dark", "saturated"]
-                    counts_dataset.attrs["darkThreshold"] = dark_threshold
-                    counts_dataset.attrs["saturationThreshold"] = 255
-                
-                counts_dataset = data_group["numDarkAndSaturatedPixels"]
-                counts_dataset.resize(end_frame, axis=0)
-                counts_dataset[frames_written:end_frame] = dark_and_saturated_counts
+                # Each row counts the linearized Bayer samples imputed in one frame.
+                name: str
+                key: str
+                counts_dataset: h5py.Dataset
+                for name, key in (("nFloor", "n_floor"), ("nCeiling", "n_ceiling")):
+                    if name not in data_group:
+                        counts_dataset = data_group.create_dataset(
+                            name, shape=(0, 3), maxshape=(None, 3), chunks=True,
+                            dtype=np.int64, compression="gzip", compression_opts=4, shuffle=True,
+                        )
+                        counts_dataset.attrs["columns"] = ["R", "G", "B"]
+                    counts_dataset = data_group[name]
+                    counts_dataset.resize(end_frame, axis=0)
+                    counts_dataset[frames_written:end_frame] = data_and_processing_metadata[key]
 
                 # Append this AGC buffer
                 for name, values in {
@@ -530,7 +526,7 @@ def _process_raw_world_helper(
         assert frames_written == total_frames, f"Wrote {frames_written} of {total_frames} world frames."
 
         # Ensure all of the data that uses this number have the correct number of values too
-        for name in ("frames", "averageFrames", "coneWeights", "sceneIlluminance", "numDarkAndSaturatedPixels"):
+        for name in ("frames", "averageFrames", "coneWeights", "sceneIlluminance", "nFloor", "nCeiling"):
             assert len(data_group[name]) == total_frames, f"Expected {total_frames} rows in data/{name}."
         for name in ("analogGain", "digitalGain", "exposure", "timestamps"):
             assert agc_group[name].shape == (total_frames,), f"Expected {total_frames} values in agcSettings/{name}."
@@ -1052,6 +1048,7 @@ def process_raw_recording(
     chunk_ranges: dict[Literal["W", "M"], tuple[int | None]] = {sensor_name: (0, None) for sensor_name in "WM"},
     n_workers: int = world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int = world_util.WORLD_DEMOSAIC_WORKERS,
+    torsion_deg: np.ndarray | None = None,
 ) -> None:
     """Process world-camera data first, then joint minispectrometer spectra.
 
@@ -1073,6 +1070,8 @@ def process_raw_recording(
         age: Required participant age forwarded to world reconstruction.
         gaze_xy_px: One row of one-based camera pixel X/Y coordinates per world frame
             in the full recording, in chunk and frame order.
+        torsion_deg: One ocular torsion angle in degrees per world frame, in
+            the same order as gaze. None uses zero torsion throughout.
 
     Returns:
         None. Writes native HDF5 world and MS output files, including world
@@ -1125,7 +1124,7 @@ def process_raw_recording(
     _process_raw_world_helper(
         recording_metadata,
         files=files_by_sensor["W"], world_filepath=world_filepath,
-        age=age, gaze_xy_px=gaze_xy_px, chunk_range=chunk_ranges["W"],
+        age=age, gaze_xy_px=gaze_xy_px, torsion_deg=torsion_deg, chunk_range=chunk_ranges["W"],
         overwrite_existing=overwrite_existing, verbose=verbose,
         n_workers=n_workers, demosaic_n_workers=demosaic_n_workers,
     )
@@ -1471,10 +1470,16 @@ def _plot_processed_eye_helper(
         ms_timestamps_s: np.ndarray = _read_ms_timestamps_gka_s(saved_ms)
 
     # Align the Neon streams to the world camera. MS is already in GKA seconds.
+    neon_dir: Path = eye_state_export_paths[0].parent
     aligned: dict = align_sensors.align_timestamps(
         {"world": raw_recording_path, "ms": None},
-        {"raw": {"3d_eye_states": eye_state_ns, "gaze": raw_neon_path,
-                 "blinks": raw_neon_path, "world_timestamps": raw_neon_path},
+        {"raw": {
+             "3d_eye_states": eye_state_ns,
+             "gaze": neon_dir / "gaze.csv",
+             "blinks": neon_dir / "blinks.csv",
+             "imu": neon_dir / "imu.csv",
+             "world_timestamps": neon_dir / "world_timestamps.csv",
+         },
          "egocentric_video_mapper_results": {
              "alternative_camera_timestamps": mapped_world_ns,
              "alternative_camera_gaze": mapped_gaze_ns,

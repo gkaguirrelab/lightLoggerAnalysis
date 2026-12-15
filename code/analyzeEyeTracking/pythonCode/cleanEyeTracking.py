@@ -11,7 +11,9 @@ from pandas.api.typing import Rolling
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from matplotlib.axes import Axes
-from scipy.interpolate import PchipInterpolator
+from scipy.integrate import cumulative_trapezoid
+from scipy.interpolate import PchipInterpolator, interp1d
+from scipy.signal import butter, lfilter
 from scipy.ndimage import maximum_filter1d
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -550,6 +552,76 @@ def _detect_transient_blinks(
     return inferred_blinks
 
 
+def _counter_roll_torsion(
+    imu_path: pathlib.Path,
+    gaze_timestamps_ns: np.ndarray,
+    static_gain: float,
+    dynamic_gain: float,
+    crossover_hz: float,
+    rolloff_hz: float,
+) -> np.ndarray:
+    """Estimate ocular torsion in degrees at each retained gaze sample.
+
+    Use the IMU roll angle for sustained head tilt and the integrated gyro
+    for faster movements. Both measurements use the Neon clock.
+    """
+
+    # Keep the gaze timeline intact even when the recording has no IMU.
+    if not imu_path.is_file() or (static_gain == 0 and dynamic_gain == 0):
+        return np.zeros(len(gaze_timestamps_ns))
+
+    # Use the first retained gaze sample as time zero for both sensors.
+    imu: pd.DataFrame = pd.read_csv(
+        imu_path, usecols=["timestamp [ns]", "gyro y [deg/s]", "roll [deg]"],
+        float_precision="round_trip",
+    )
+    imu_time_s: np.ndarray = (imu["timestamp [ns]"].to_numpy(dtype=float) - gaze_timestamps_ns[0]) / 1e9
+    gaze_time_s: np.ndarray = (gaze_timestamps_ns - gaze_timestamps_ns[0]) / 1e9
+
+    # Keep the first measurement at each timestamp and discard missing rates
+    # before estimating the usual interval between IMU samples.
+    time_s, first_indices = np.unique(imu_time_s, return_index=True)
+    rate: np.ndarray = imu["gyro y [deg/s]"].to_numpy(dtype=float)[first_indices]
+    valid: np.ndarray = np.isfinite(time_s) & np.isfinite(rate)
+    if valid.sum() < 2:
+        return np.zeros(len(gaze_time_s))
+
+    time_s = time_s[valid]
+    sampling_frequency: float = 1 / np.median(np.diff(time_s))
+
+    # Integrate on the original, uneven timeline. The filters below need
+    # equally spaced samples, starting at the first usable IMU measurement.
+    gyro_roll: np.ndarray = cumulative_trapezoid(rate[valid], time_s, initial=0)
+    intervals: int = int(np.floor((time_s[-1] - time_s[0]) * sampling_frequency))
+    uniform_time_s: np.ndarray = time_s[0] + np.arange(intervals + 1) / sampling_frequency
+    gyro_roll = np.interp(uniform_time_s, time_s, gyro_roll)
+
+    # Remove slow drift from the integrated gyro, then suppress high-frequency
+    # noise. Keep the cutoff below the Nyquist frequency for slower recordings.
+    high_b, high_a = butter(1, crossover_hz, btype="high", fs=sampling_frequency)
+    low_b, low_a = butter(1, min(rolloff_hz, 0.45 * sampling_frequency), fs=sampling_frequency)
+    dynamic: np.ndarray = lfilter(high_b, high_a, gyro_roll)
+    dynamic = lfilter(low_b, low_a, dynamic)
+
+    # The slower component comes from gravity-referenced roll. Interpolate
+    # across missing tilt samples and extend the end slopes to the gyro limits.
+    static: np.ndarray = np.zeros_like(dynamic)
+    if static_gain != 0:
+        tilt: np.ndarray = imu["roll [deg]"].to_numpy(dtype=float)[first_indices][valid]
+        valid_tilt: np.ndarray = np.isfinite(tilt)
+        if valid_tilt.sum() >= 2:
+            tilt = interp1d(time_s[valid_tilt], tilt[valid_tilt], fill_value="extrapolate")(uniform_time_s)
+            tilt -= np.median(tilt)
+
+            # Start the filter at the initial tilt so it does not ramp up from zero.
+            b, a = butter(1, crossover_hz, fs=sampling_frequency)
+            static, _ = lfilter(b, a, tilt, zi=[(b[1] - a[1]) * tilt[0]])
+
+    # Apply the two gains and use zero torsion outside the IMU recording.
+    torsion_deg: np.ndarray = static_gain * static + dynamic_gain * dynamic
+    return np.interp(gaze_time_s, uniform_time_s, torsion_deg, left=0, right=0)
+
+
 def clean_eye_data(
     raw_neon_path: str | pathlib.Path,
     processing_neon_path: str | pathlib.Path,
@@ -592,6 +664,10 @@ def clean_eye_data(
     ap_return_win_s: float = 0.2,
     ap_return_tol_mm: float = 0.75,
     smoothing_samples: int = 3,
+    ocr_static_gain: float = 0.1,
+    ocr_dynamic_gain: float = 0.5,
+    ocr_crossover_hz: float = 0.5,
+    ocr_rolloff_hz: float = 15.0,
     plot_output_path: str | pathlib.Path | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     """Clean eye and gaze measurements and put them on the same timeline.
@@ -604,13 +680,13 @@ def clean_eye_data(
 
     Args:
         raw_neon_path (str | pathlib.Path):
-            Folder containing 3d_eye_states.csv and blinks.csv.
+            Folder containing 3d_eye_states.csv, blinks.csv, and optionally imu.csv.
 
         processing_neon_path (str | pathlib.Path):
             Folder containing alternative_camera_gaze.csv.
 
         verbose (bool):
-            Display the six-panel raw/cleaned comparison figure when True.
+            Display the seven-panel raw/cleaned comparison figure when True.
             False still creates the figure in memory for a browser or caller.
 
         pupil_diameter_thresholds (tuple[float, float]):
@@ -726,6 +802,13 @@ def clean_eye_data(
         smoothing_samples (int):
             Number of nearby samples used for smoothing; must be positive and odd.
 
+        ocr_static_gain, ocr_dynamic_gain (float):
+            Fractions of sustained and changing head roll used for ocular torsion.
+
+        ocr_crossover_hz, ocr_rolloff_hz (float):
+            Frequency separating slow and fast roll, and the upper cutoff for
+            the fast component, in Hz.
+
         plot_output_path (str | pathlib.Path | None):
             Save the comparison PDF here when provided. None does not save a
             plot. Saving is independent of verbose.
@@ -735,7 +818,8 @@ def clean_eye_data(
         two columns are elapsed time in seconds and the original Neon gaze
         timestamp in int64 nanoseconds. Time zero is the first retained gaze
         sample. The remaining columns contain pupil diameter, average eyelid
-        opening, left-minus-right eyelid opening (mm), and gaze x and y (px).
+        opening, left-minus-right eyelid opening (mm), gaze x and y (px), ocular torsion (degrees), and the
+        padded, merged blink mask used to exclude gaze before interpolation.
 
     Raises:
         ValueError: Invalid window sizes, negative padding or gaps, invalid or
@@ -1269,11 +1353,18 @@ def clean_eye_data(
         )
         raw_blinks[within_blink] = True
 
+    # Estimate torsion at exactly the timestamps used for the cleaned gaze.
+    torsion_deg: np.ndarray = _counter_roll_torsion(
+        pathlib.Path(raw_neon_path) / "imu.csv", valid_gaze_timestamps_ns,
+        ocr_static_gain, ocr_dynamic_gain, ocr_crossover_hz, ocr_rolloff_hz,
+    )
+
     _plot_summary(
         relative_timestamps_s,
         plot_raw,
         smoothed_final_data,
         raw_blinks,
+        torsion_deg=torsion_deg,
         event_masks={
             "Merged Blink Mask": merged_blinks,
             "Inferred (Pupil)": pupil_blinks,
@@ -1301,6 +1392,10 @@ def clean_eye_data(
         "general_max_gap": general_max_gap,
         "blink_max_gap": blink_max_gap,
         "smoothing_samples": smoothing_samples,
+        "ocr_static_gain": ocr_static_gain,
+        "ocr_dynamic_gain": ocr_dynamic_gain,
+        "ocr_crossover_hz": ocr_crossover_hz,
+        "ocr_rolloff_hz": ocr_rolloff_hz,
         "max_general_gap_s": max_general_gap_s,
         "max_blink_gap_s": max_blink_gap_s,
         "min_inter_blink_s": min_inter_blink_s,
@@ -1343,6 +1438,8 @@ def clean_eye_data(
         "eyelid aperture difference [mm]": smoothed_final_data[:, 2],
         "gaze x [px]": smoothed_final_data[:, 3],
         "gaze y [px]": smoothed_final_data[:, 4],
+        "torsion [deg]": torsion_deg,
+        "blink": merged_blinks,
     })
 
     return cleaned_data, metadata
@@ -1356,10 +1453,11 @@ def _plot_summary(
     plot_output_path: str | pathlib.Path | None = None,
     *,
     verbose: bool = True,
+    torsion_deg: np.ndarray,
     event_masks: dict[str, np.ndarray] | None = None,
     gaze_bounds: tuple[int, int] = (640, 480),
 ) -> Figure:
-    """Plot raw and cleaned measurements together in six panels.
+    """Plot raw and cleaned measurements together in seven panels.
 
     Use the same time axis for all panels so changes in eye measurements,
     gaze, and blink events can be compared. Optionally save or show the plot.
@@ -1384,6 +1482,9 @@ def _plot_summary(
         verbose (bool):
             Display the figure when True; browser previews display it themselves.
 
+        torsion_deg (np.ndarray):
+            Estimated ocular torsion at each gaze sample in degrees.
+
         event_masks (dict[str, np.ndarray] | None):
             Optional True/False event arrays with keys Merged Blink Mask, Inferred
             (Pupil),
@@ -1397,7 +1498,7 @@ def _plot_summary(
 
     Notes:
         Panels show pupil size, average eyelid opening, left-minus-right eyelid
-        opening, horizontal gaze, vertical gaze, and blink events. The last panel
+        opening, horizontal gaze, vertical gaze, torsion, and blink events. The last panel
         compares recorded blinks with detected blinks and out-of-bounds gaze when
         those extra masks are provided. Gaze axes use the camera's pixel limits.
     """
@@ -1410,6 +1511,7 @@ def _plot_summary(
         "Eyelid Aperture Difference (Left - Right)",
         "Gaze X",
         "Gaze Y",
+        "Ocular Torsion",
         "Blink Events and Out-of-Bounds Gaze",
     )
 
@@ -1421,15 +1523,16 @@ def _plot_summary(
         "Difference [mm]",
         "Position [px]",
         "Position [px]",
+        "Torsion [deg]",
         "Blink Active",
     )
     figure: Figure
     axes: np.ndarray
 
 
-    # Create six aligned panels sharing the same time axis.
+    # Create seven aligned panels sharing the same time axis.
     figure, axes = plt.subplots(
-        6, 1, figsize=(18, 11), sharex=True, constrained_layout=True
+        7, 1, figsize=(18, 13), sharex=True, constrained_layout=True
     )
     figure.suptitle("Eye Data Processing: Raw vs Cleaned", fontsize=12, fontweight="bold")
     column: int
@@ -1439,12 +1542,13 @@ def _plot_summary(
         axis.plot(time, raw[:, column], "k.", markersize=3, label="Raw")
         axis.plot(time, cleaned[:, column], "r-", linewidth=1, label="Cleaned")
 
-    axes[5].plot(time, raw_blinks.astype(float), "k-", linewidth=1.5, label="Native (blinks.csv)")
+    axes[5].plot(time, torsion_deg, "b-", linewidth=1, label="Estimated torsion")
+    axes[6].plot(time, raw_blinks.astype(float), "k-", linewidth=1.5, label="Native (blinks.csv)")
     if event_masks is not None:
 
         # Shade the full set of excluded blink samples, then draw each
         # source separately to show why those samples were marked.
-        axes[5].fill_between(
+        axes[6].fill_between(
             time, event_masks["Merged Blink Mask"].astype(float),
             color=(0.85, 0.90, 1.0), label="Merged Blink Mask",
         )
@@ -1458,7 +1562,7 @@ def _plot_summary(
         color: str
         for name, color in event_colors:
 
-            axes[5].plot(
+            axes[6].plot(
                 time, event_masks[name].astype(float),
                 color=color, linewidth=1.2, label=name,
             )
@@ -1471,8 +1575,8 @@ def _plot_summary(
         axis.axhline(upper_bound, color="b", linestyle="--", linewidth=0.8)
         axis.set_ylim(0, upper_bound)
 
-    axes[5].set_ylim(-0.1, 1.1)
-    axes[5].set_xlabel("Time [s]")
+    axes[6].set_ylim(-0.1, 1.1)
+    axes[6].set_xlabel("Time [s]")
     title: str
     unit: str
     for axis, title, unit in zip(axes, titles, units):

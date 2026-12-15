@@ -231,7 +231,7 @@ def choose_data_directory(initial_directory: str) -> str:
 
 
 def zoom_time_axis(event) -> None:
-    """Zoom all six shared time axes around the cursor when the wheel scrolls."""
+    """Zoom all seven shared time axes around the cursor when the wheel scrolls."""
     if event.inaxes is None or event.xdata is None:
         return
     axis = event.inaxes

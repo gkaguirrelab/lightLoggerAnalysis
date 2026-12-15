@@ -96,7 +96,7 @@ class ViewerTests(AsyncHTTPTestCase):
         result = json.loads(response.body)
         self.assertEqual(set(result["parameters"]), set(server.PARAMETER_DEFAULTS))
         figure = server.plt.gcf()
-        self.assertEqual(len(figure.axes), 6)
+        self.assertEqual(len(figure.axes), 7)
         self.assertEqual([axis.get_title() for axis in figure.axes], expected_titles)
         for axis, lines in zip(figure.axes, expected_lines):
             self.assertEqual(len(axis.lines), len(lines))

@@ -668,15 +668,15 @@ def video_to_hdf5(video_path: str, output_path: str,
                  apply_floor_celing: bool=False, 
                  zeros_as_nans: bool=False,
                  ceiling_as_nans: bool=False, 
-                 visualize_results: bool=False,
+                 verbose: bool=False,
                  ceiling: int=255, 
-                 floor: int=0
+                 floor: int=0,
+                 datatype: type[np.uint8] | type[np.float64]=np.float64
                 ) -> None:
     """Convert a video to an HDF5 file with optional pixel transformations.
 
     Reads frames from the specified interval, applies optional floor/ceiling
-    clipping and NaN substitution, and writes each frame as float64 into a
-    resizable HDF5 dataset.
+    clipping and NaN substitution, and writes each frame to the /video dataset.
 
     Args:
         video_path: Path to the input video file.
@@ -688,12 +688,21 @@ def video_to_hdf5(video_path: str, output_path: str,
             the floor or ceiling to fully black or white.
         zeros_as_nans: If True, replaces zero-valued pixels with NaN.
         ceiling_as_nans: If True, replaces ceiling-valued pixels with NaN.
-        visualize_results: If True, displays a progress bar.
+        verbose: If True, displays a progress bar.
         ceiling: Upper pixel value threshold for clipping.
         floor: Lower pixel value threshold for clipping.
+        datatype: Use np.uint8 to keep the original 8-bit pixel values or
+            np.float64 (default) to support NaN masking.
     """
     assert os.path.exists(video_path), f"Video path: {video_path} does not exist"
     assert output_path.endswith(".hdf5"), f"Output path: {output_path} must end in .hdf5"
+
+    # Check the output type before opening the file. Only floating-point
+    # frames can represent the NaNs used to mask dark or saturated pixels.
+    if datatype is not np.uint8 and datatype is not np.float64:
+        raise ValueError(f"Expected np.uint8 or np.float64, got {datatype=}")
+    if datatype is np.uint8 and (zeros_as_nans or ceiling_as_nans):
+        raise ValueError("Use datatype=np.float64 when zeros_as_nans or ceiling_as_nans is enabled.")
 
     # Open the video via cv2 
     video_stream: cv2.VideoCapture = cv2.VideoCapture(video_path)
@@ -725,13 +734,13 @@ def video_to_hdf5(video_path: str, output_path: str,
                                         shape=frame_array_shape_tuple,
                                         maxshape=max_frame_array_shape_tuple,
                                         chunks=chunks_shape_tuple,
-                                        dtype=np.float64
+                                        dtype=datatype
                                       )
 
 
         # Read frames from the interval 
         written_frame_idx: int = 0
-        iterator: Iterable = tqdm(range(start_frame, end_frame)) if visualize_results is True else range(start_frame, end_frame)
+        iterator: Iterable = tqdm(range(start_frame, end_frame)) if verbose is True else range(start_frame, end_frame)
         for frame_num in iterator:
             # Attempt to read in a video 
             # from the stream 
@@ -761,10 +770,9 @@ def video_to_hdf5(video_path: str, output_path: str,
                 video_stream.release() 
                 raise Exception(f"Color mode: {color_mode} is unsupported")
 
-            # Covert this frame to float right away 
-            # for our transformations and for the fact 
-            # that it will be saved as a float
-            frame = frame.astype(np.float64)
+            # OpenCV already gives us uint8 frames. Only allocate a new
+            # array when the requested datatype differs from the input.
+            frame = frame.astype(datatype, copy=False)
 
 
             # If we want to apply floor ceiling, 

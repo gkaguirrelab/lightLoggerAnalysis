@@ -200,7 +200,7 @@ def estimate_joint_radiance_spectrum(
             dimmer readings. Defaults match the MATLAB implementation.
         beta: Strength of the penalty on the spectrum's squared magnitude.
         solver_tolerance: Numerical convergence tolerance for bounded least squares.
-        solver_max_iterations: Maximum number of iterations allowed per reading.
+        solver_max_iterations: Maximum iterations per reading. At the cap, use the solver's final spectrum.
         wavelength_range_nm: Exclusive fit limits in nanometers. Wavelengths outside
             the interval stay zero on the returned calibration grid.
 
@@ -214,7 +214,7 @@ def estimate_joint_radiance_spectrum(
     Raises:
         ValueError: MS or RGB shapes are incompatible, or calibrated measurements
             are nonfinite or negative.
-        RuntimeError: A spectral fit fails to converge.
+        RuntimeError: The solver fails for a reason other than reaching the iteration cap.
         AssertionError: Photoreceptor calibration does not match the wavelength grid.
 
     Notes:
@@ -306,7 +306,8 @@ def estimate_joint_radiance_spectrum(
             system, target, bounds=(0, np.inf),
             tol=solver_tolerance, max_iter=solver_max_iterations,
         )
-        if not fit.success:
+        # SciPy status 0 returns the final estimate at the iteration cap.
+        if not fit.success and fit.status != 0:
             raise RuntimeError(
                 f"Joint spectral fit failed at reading {index}: {fit.message}"
             )
