@@ -1,5 +1,5 @@
 % =========================================================================
-% Pupil Labs Data Cleaning, Imputation, and Kinematic Smoothing Routine
+% Pupil Labs Data Cleaning, Imputation, Kinematic Smoothing, and OCR Routine
 % =========================================================================
 
 % 0. Analysis Parameters, Thresholds, and Sensor Dimensions
@@ -58,6 +58,13 @@ params.max_blink_gap_s   = 5.0;  % Single blink & sequential blink cluster cap [
 % Final smoothing
 params.smooth_window_samples = 3; % Median & Savitzky-Golay filter window [samples]
 
+% Ocular counter-roll (OCR) torsion model parameters
+% Literature values: static ~0.1, dynamic ~0.5 (set both to 0 to disable)
+params.ocr_static_gain  = 0.1;  % Counter-roll gain for sustained head tilt
+params.ocr_dynamic_gain = 0.5;  % Counter-roll gain for dynamic head roll
+params.ocr_crossover_hz = 0.5;  % Corner frequency of complementary filters [Hz]
+params.ocr_rolloff_hz   = 15.0; % Low-pass corner of dynamic term [Hz]
+
 % =========================================================================
 % 1. Load Data Files
 % =========================================================================
@@ -72,6 +79,13 @@ gaze_data = readtable('alternative_camera_gaze.csv', opts_gaze);
 opts_blinks = detectImportOptions('blinks.csv');
 opts_blinks.VariableNamingRule = 'preserve';
 blinks_data = readtable('blinks.csv', opts_blinks);
+
+has_imu = isfile('imu.csv');
+if has_imu
+    opts_imu = detectImportOptions('imu.csv');
+    opts_imu.VariableNamingRule = 'preserve';
+    imu_data = readtable('imu.csv', opts_imu);
+end
 
 % =========================================================================
 % 2. Define Master Timeline & Interpolate Eye States onto Gaze Timebase
@@ -276,46 +290,72 @@ aperture_diff_final = aperture_L_final - aperture_R_final;
 gaze_x_final        = smoothdata(gaze_x_clean, 'sgolay', w);
 gaze_y_final        = smoothdata(gaze_y_clean, 'sgolay', w);
 
-cleaned_data_matrix = [t_sec, pupil_final, aperture_mean_final, aperture_diff_final, gaze_x_final, gaze_y_final];
+% =========================================================================
+% 8. Ocular Counter-Roll (OCR) Torsion from IMU
+% =========================================================================
+if has_imu && (params.ocr_static_gain ~= 0 || params.ocr_dynamic_gain ~= 0)
+    imu_t_sec          = (imu_data.("timestamp [ns]") - t_ns(1)) / 1e9;
+    imu_roll_rate_degs = imu_data.("gyro y [deg/s]");
+    imu_roll_deg       = imu_data.("roll [deg]");
+
+    [torsion_tu, torsion_series_deg] = counterRollTorsion( ...
+        imu_t_sec, imu_roll_rate_degs, imu_roll_deg, ...
+        params.ocr_static_gain, params.ocr_dynamic_gain, ...
+        params.ocr_crossover_hz, params.ocr_rolloff_hz);
+
+    torsion_deg_final = interp1(torsion_tu, torsion_series_deg, t_sec, 'linear', NaN);
+    torsion_deg_final(isnan(torsion_deg_final)) = 0; % samples outside IMU record
+else
+    torsion_deg_final = zeros(size(t_sec));
+end
+
+% Columns: [t_sec, pupil, aperture_mean, aperture_diff, gaze_x, gaze_y, torsion_deg]
+cleaned_data_matrix = [t_sec, pupil_final, aperture_mean_final, aperture_diff_final, ...
+                       gaze_x_final, gaze_y_final, torsion_deg_final];
 
 % =========================================================================
-% 8. Visualization: Raw vs. Cleaned Data Vectors
+% 9. Visualization: Raw vs. Cleaned Data Vectors
 % =========================================================================
-figure('Name', 'Eye Data Processing: Raw vs Cleaned', 'Position', [100, 100, 800, 1400]);
+figure('Name', 'Eye Data Processing: Raw vs Cleaned', 'Position', [100, 100, 800, 1600]);
 
-subplot(6,1,1); hold on;
+subplot(7,1,1); hold on;
 plot(t_sec, pupil_raw, 'k.');
 plot(t_sec, pupil_final, 'r-', 'LineWidth', 1);
 title('Pupil Diameter'); ylabel('Diameter [mm]');
 legend('Raw', 'Cleaned', 'Location', 'best'); grid on; hold off;
 
-subplot(6,1,2); hold on;
+subplot(7,1,2); hold on;
 plot(t_sec, aperture_mean_raw, 'k.');
 plot(t_sec, aperture_mean_final, 'r-', 'LineWidth', 1);
 title('Mean Eyelid Aperture (L/R Combined)'); ylabel('Aperture [mm]');
 grid on; hold off;
 
-subplot(6,1,3); hold on;
+subplot(7,1,3); hold on;
 plot(t_sec, aperture_diff_raw, 'k.');
 plot(t_sec, aperture_diff_final, 'r-', 'LineWidth', 1);
 title('Eyelid Aperture Difference (Left - Right)'); ylabel('Difference [mm]');
 grid on; hold off;
 
-subplot(6,1,4); hold on;
+subplot(7,1,4); hold on;
 plot(t_sec, gaze_x_raw, 'k.');
 plot(t_sec, gaze_x_final, 'r-', 'LineWidth', 1);
 yline(params.gaze_x_bounds_px, 'b--', 'LineWidth', 0.8);
 title('Gaze X'); ylabel('Position [px]');
 ylim([0 params.sensor_width_px]); grid on; hold off;
 
-subplot(6,1,5); hold on;
+subplot(7,1,5); hold on;
 plot(t_sec, gaze_y_raw, 'k.');
 plot(t_sec, gaze_y_final, 'r-', 'LineWidth', 1);
 yline(params.gaze_y_bounds_px, 'b--', 'LineWidth', 0.8);
 title('Gaze Y'); ylabel('Position [px]');
 ylim([0 params.sensor_height_px]); grid on; hold off;
 
-subplot(6,1,6); hold on;
+subplot(7,1,6); hold on;
+plot(t_sec, torsion_deg_final, 'b-', 'LineWidth', 1);
+title('Estimated Ocular Counter-Roll Torsion'); ylabel('Torsion [deg]');
+grid on; hold off;
+
+subplot(7,1,7); hold on;
 area(t_sec, double(is_blink_merged), 'FaceColor', [0.85 0.90 1.0], 'EdgeColor', 'none');
 plot(t_sec, is_blink_raw, 'k-', 'LineWidth', 1.5);
 plot(t_sec, is_blink_inferred_raw, 'r-', 'LineWidth', 1.5);
@@ -375,5 +415,53 @@ function filled = imputeWithBlinkCap(vec, method, blink_mask, max_general_sample
         if (e - s + 1) > max_general_samples && ~any(blink_mask(s:e))
             filled(s:e) = NaN;
         end
+    end
+end
+
+function [tu, torsion] = counterRollTorsion(imuTimeS, rollRateDegS, rollDeg, ...
+    staticGain, dynamicGain, crossoverHz, rolloffHz)
+% Two-term ocular counter-roll model on a uniform time grid:
+%   static  (otolith, gravity-referenced) : staticGain  * LP_c( rollDeg - median(rollDeg) )
+%   dynamic (semicircular canal; tVOR)    : dynamicGain * LP_r( HP_c( integral of roll rate ) )
+% LP_c and HP_c are complementary first-order filters with corner crossoverHz;
+% LP_r is first-order with corner rolloffHz. All filters are causal (bilinear
+% transform; base MATLAB filter()).
+    [t, iu] = unique(imuTimeS(:));
+    rate = rollRateDegS(iu);
+    ok = isfinite(t) & isfinite(rate);
+    fs = 1 / median(diff(t(ok)));
+    tu = (t(find(ok, 1)):1/fs:t(find(ok, 1, 'last')))';
+
+    rollGyro = interp1(t(ok), cumtrapz(t(ok), rate(ok)), tu);
+    rollGyro = rollGyro - rollGyro(1);
+
+    [bL, aL] = firstOrder(crossoverHz, fs, 'low');
+    [bH, aH] = firstOrder(crossoverHz, fs, 'high');
+    [bR, aR] = firstOrder(min(rolloffHz, 0.45 * fs), fs, 'low');
+
+    dynamic = filter(bR, aR, filter(bH, aH, rollGyro));
+
+    if staticGain ~= 0
+        tilt = rollDeg(iu);
+        okT = ok & isfinite(tilt);
+        tilt = interp1(t(okT), tilt(okT), tu, 'linear', 'extrap');
+        tilt = tilt - median(tilt);
+        % Start the filter at the initial tilt to avoid a start-up transient
+        static = filter(bL, aL, tilt, (bL(2) - aL(2)) * tilt(1));
+    else
+        static = zeros(size(tu));
+    end
+
+    torsion = staticGain * static + dynamicGain * dynamic;
+end
+
+function [b, a] = firstOrder(fc, fs, type)
+% First-order Butterworth low- or high-pass by the bilinear transform
+    K = tan(pi * fc / fs);
+    a = [1, (K - 1) / (K + 1)];
+    if strcmp(type, 'low')
+        b = [K, K] / (K + 1);
+    else
+        b = [1, -1] / (K + 1);
     end
 end

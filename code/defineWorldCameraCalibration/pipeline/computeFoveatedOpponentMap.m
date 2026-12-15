@@ -1,25 +1,33 @@
-function [postRecepMap, coneWeights, AzGrid, ElGrid, cameraIllumLux] = computeFoveatedOpponentMap(integratedRadianceMap, options)
-% COMPUTEFOVEATEDOPPONENTMAP Converts an integrated RGB radiance map into a 
-% foveated, post-receptoral opponent channel map using a uniform RGB-to-LMS 
-% conversion based on 2-degree cone fundamentals. Applies a 3D spherical 
-% rotation following Listing's Law to center the visual field on gaze.
+function [postRecepMap, coneWeights, AzGrid, ElGrid, cameraIllumLux, torsionDeg] = computeFoveatedOpponentMap(integratedRadianceMap, options)
+% COMPUTEFOVEATEDOPPONENTMAP Converts an integrated RGB radiance map into a
+% foveated, post-receptoral opponent channel map using a uniform RGB-to-LMS
+% conversion based on 2-degree cone fundamentals. Applies a 3D spherical
+% rotation following Listing's Law to center the visual field on gaze, and
+% optionally applies ocular torsion as a rotation about the line of sight.
 % Also computes mean scene luminance.
+%
+% The torsion is composed with the Listing's Law rotation so the frame is
+% resampled only once. The sign convention matches the Neon IMU: a torsion
+% equal to the head roll removes the image rotation caused by head roll.
 %
 % Inputs:
 %   integratedRadianceMap - H x W x 3 matrix of RGB radiance
 %
 % Name-Value Arguments:
-%   gazeX, gazeY     - Fixation coordinates (defaults to center of image)
-%   azimuthGrid      - Grid spacing for azimuth (default: -90:0.5:90)
-%   elevationGrid    - Grid spacing for elevation (default: -90:0.5:90)
-%   balanceNeutral   - Dynamically adapt weights to the scene mean (default: false)
+%   gazeX, gazeY          - Fixation coordinates (defaults to center of image)
+%   azimuthGrid           - Grid spacing for azimuth (default: -90:0.5:90)
+%   elevationGrid         - Grid spacing for elevation (default: -90:0.5:90)
+%   balanceNeutral        - Dynamically adapt weights to the scene mean (default: false)
 %   wL_eff, wM_eff, wS_eff - Fixed cone weights when not balancing neutral
+%   torsionDeg            - Eye torsion to apply about the line of sight in
+%                           degrees (default: 0; NaN is treated as 0)
 %
 % Outputs:
-%   postRecepMap        - Resampled post-receptoral opponent channels (Ach, RG, BY)
-%   coneWeights         - The effective [wL, wM, wS] weights used
-%   AzGrid, ElGrid      - The visual angle coordinate grids
-%   cameraIllumLux      - The illuminance
+%   postRecepMap          - Resampled post-receptoral opponent channels (Ach, RG, BY)
+%   coneWeights           - The effective [wL, wM, wS] weights used
+%   AzGrid, ElGrid        - The visual angle coordinate grids
+%   cameraIllumLux        - The illuminance
+%   torsionDeg            - The eye torsion applied (deg)
 
 arguments
     integratedRadianceMap (:,:,3) double
@@ -31,6 +39,7 @@ arguments
     options.wL_eff (1,1) double = 1
     options.wM_eff (1,1) double = 1.33
     options.wS_eff (1,1) double = 5
+    options.torsionDeg (1,1) double = 0
 end
 
 persistent nativeAzimuthMap nativeElevationMap F_interp rgb2lmsMatrix rgb2lumVector
@@ -100,9 +109,20 @@ K = [  0,       0,      gx_vec;
 
 R = eye(3) + K + (K * K) / (1 + gz_vec);
 
+% Ocular torsion about the line of sight (gaze-centered +Z axis)
+if isfinite(options.torsionDeg)
+    torsionDeg = options.torsionDeg;
+else
+    torsionDeg = 0;
+end
+
+Rtorsion = [cosd(torsionDeg), -sind(torsionDeg), 0;
+            sind(torsionDeg),  cosd(torsionDeg), 0;
+            0,                 0,                1];
+
 % Transform gaze-centered unit vectors into native camera-frame (Az, El)
 gazeVecs = [xGaze(:)'; yGaze(:)'; zGaze(:)'];
-camVecs = R * gazeVecs;
+camVecs = R * Rtorsion * gazeVecs;
 
 QueryAz = reshape(atan2d(camVecs(1, :), camVecs(3, :)), outH, outW);
 QueryEl = reshape(asind(max(-1, min(1, camVecs(2, :)))), outH, outW);
