@@ -3451,21 +3451,19 @@ def world_timestamps_from_chunks(raw_chunks_path: str,
                                  verbose: bool=False,
                                  fill_missing_frames: bool=True
                                 ) -> np.ndarray:
-    """Return the concatenated world-camera timestamp vector.
+    """Return world-camera timestamps in frame order.
 
-    This is a convenience wrapper around ``world_metadata_from_chunks`` that
-    extracts only the timestamp column after chunk concatenation and any gap
-    interpolation.
+    For raw chunks, the default output has one timestamp per frame in the
+    gap-filled video. Recorded frames keep their original timestamps.
 
     Args:
-        raw_chunks_path: Directory containing world metadata chunks.
-        convert_to_seconds: Whether to convert the stored nanosecond
-            timestamps into seconds.
+        raw_chunks_path: Directory containing config.pkl and world metadata chunks.
+        convert_to_seconds: Return seconds if True or nanoseconds if False.
         verbose: Whether to display chunk-loading progress.
-        fill_missing_frames: Whether to insert timestamps for gaps between
-            chunks. Defaults to True to preserve compatibility with existing
-            callers that relied on gaps always being filled. Set False to
-            return only timestamps of physically stored frames.
+        fill_missing_frames: If True, use the video writer's frame distribution
+            to locate gaps within and between chunks. Linearly interpolate each
+            missing timestamp between the surrounding recorded frames. If False,
+            return only timestamps of recorded frames.
 
     Returns:
         One-dimensional NumPy array of world-frame timestamps.
@@ -3697,14 +3695,14 @@ def world_metadata_from_chunks(recording_source: str | dict[str, np.ndarray | fl
                                 ) -> pd.DataFrame:
     """Assemble world timestamps and AGC settings from chunks or saved data.
 
-    The function reads ``config.pkl`` to recover the nominal world-camera
-    frame rate, loads each naturally sorted metadata chunk, and concatenates
-    them into a single table. When a timestamp gap appears between adjacent
-    chunks, it estimates how many frames are missing from the nominal frame
-    period and inserts synthetic rows whose timestamps span the gap while
-    the AGC-setting columns are filled with ``NaN``. Set
-    ``fill_missing_frames=False`` to concatenate only stored rows, preserving
-    physical frame indices even when recorded camera settings contain NaNs.
+    For a raw directory, concatenate nonempty chunks in natural filename
+    order. When filling gaps, use the same real and dummy frame positions as
+    the video writer. Interpolate timestamps linearly by frame index between
+    adjacent recorded frames, leaving all settings for inserted rows as NaN.
+    Recorded rows retain their timestamps and camera settings.
+
+    Dictionary and HDF5 inputs use their nominal frame period to timestamp
+    inserted rows.
 
     Args:
         recording_source: Directory containing ``config.pkl`` and world
@@ -3719,9 +3717,9 @@ def world_metadata_from_chunks(recording_source: str | dict[str, np.ndarray | fl
         convert_to_seconds: Whether to convert timestamps from nanoseconds
             since boot into seconds.
         verbose: Whether to show progress while loading the metadata chunks.
-        fill_missing_frames: Whether to insert timestamped NaN rows for gaps
-            between chunks. Defaults to True to preserve compatibility with
-            existing callers that relied on gaps always being filled.
+        fill_missing_frames: If True, insert rows for missing frames, including
+            gaps within chunks and across chunk boundaries. If False, return
+            only stored rows in their original order.
 
     Returns:
         ``pandas.DataFrame`` in frame order with a zero-based index and a
@@ -3943,7 +3941,7 @@ def world_metadata_from_chunks(recording_source: str | dict[str, np.ndarray | fl
         # Concatenate the metadata back together into one matrix.
         metadata = np.concatenate(metadata_parts)
 
-    # For a raw directory, assemble the chunks as before.
+    # For a raw directory, assemble the recorded rows before filling gaps.
     else:
         chunks_path: str = recording_source
         if(not os.path.isdir(chunks_path)):
@@ -3956,7 +3954,6 @@ def world_metadata_from_chunks(recording_source: str | dict[str, np.ndarray | fl
         recording_fps = float(config_data["sensors"]["W"]["sensor_mode"]["fps"])
         if not np.isfinite(recording_fps) or recording_fps <= 0:
             raise ValueError("recording_fps must be finite and positive.")
-        frame_period_ns: float = 1e9 / recording_fps
 
         # First, let's find the world metadata chunks
         world_metadata_chunks: list[str] = natsorted([os.path.join(chunks_path, filename)
@@ -3967,61 +3964,39 @@ def world_metadata_from_chunks(recording_source: str | dict[str, np.ndarray | fl
                                                 )
         assert len(world_metadata_chunks) > 0, f"0 world metadata chunks found @ {chunks_path}"
 
-        # Once we have them, let's iterate over the paths
+        # Assemble all captured frames, including any that follow an empty chunk.
         metadata_chunks: list[np.ndarray] = []
-
-        # Once we have the paths to the metadata chunks, we will simply read them in
-        path_iterator: Iterable[int] = range(len(world_metadata_chunks)) if verbose is False else tqdm(range(len(world_metadata_chunks)), desc="Loading world metadata chunks")
-
-        previous_chunk_end: float | None = None
-        current_chunk_start: float | None = None
-        for chunk_num in path_iterator:
-            # Retrieve the path to this chunk
-            metadata_chunk_path: str = world_metadata_chunks[chunk_num]
-
-            # Load in the metadata
+        chunk_paths: Iterable[str] = (
+            tqdm(world_metadata_chunks, desc="Loading world metadata chunks")
+            if verbose else world_metadata_chunks
+        )
+        for metadata_chunk_path in chunk_paths:
             world_metadata: np.ndarray = np.asarray(np.load(metadata_chunk_path), dtype=np.float64)
-            # Sometimes the last chunk is empty. If this is true, skip it
-            if(len(world_metadata) == 0):
-                break
-
-            current_chunk_start = world_metadata[0, 0]
-
-            # If this is the first chunk, we can save both the previous end
-            # and current start from it
-            if(chunk_num == 0):
-                previous_chunk_end = world_metadata[-1, 0]
-
-            # Otherwise, we need to interpolate
-            # the timestamps in between the chunks
-            # that comes BEFORE world_metadata
-            elif fill_missing_frames:
-                # Find the missing time in nano seconds
-                gap_ns: float = current_chunk_start - previous_chunk_end
-
-                # Estimate how many missing frames are between chunks
-                # We subtract 1 because the boundary timestamps already exist
-                num_missing_frames: int = max(0, int(gap_ns // frame_period_ns) - 1)
-
-                if(num_missing_frames > 0):
-                    # Calculate the timestamps for this downtime
-                    downtime_timestamps: np.ndarray = (previous_chunk_end + frame_period_ns * np.arange(1, num_missing_frames + 1))
-
-                    # Allocate an array for the downtime metadata, which will be filled with NaNs except for the timestamps
-                    downtime_metadata: np.ndarray = np.full( (len(downtime_timestamps), world_metadata.shape[1]), np.nan, dtype=world_metadata.dtype )
-                    downtime_metadata[:, 0] = downtime_timestamps
-
-                    # Combine them into the world metadata BEFORE the existing world metadata
-                    world_metadata = np.concatenate([downtime_metadata, world_metadata])
-
-                # Now, the previous chunk end is the last timestamp in this buffer
-                previous_chunk_end = world_metadata[-1, 0]
-
-            # Save it to the running list
+            if len(world_metadata) == 0:
+                continue
             metadata_chunks.append(world_metadata)
 
-        # convert to standardized np array
+        if not metadata_chunks:
+            raise ValueError(f"No recorded world frames in {chunks_path}")
         metadata = np.vstack(metadata_chunks)
+
+        if fill_missing_frames:
+            # Match the video writer's dummy frames within and between chunks.
+            real_and_dummy_frames: np.ndarray = generate_real_dummy_frame_distribution(chunks_path)
+
+            # True marks a recorded frame and False marks a dummy frame.
+            real_frames: np.ndarray = np.argwhere(real_and_dummy_frames)[:, 0]
+            dummy_frames: np.ndarray = np.argwhere(~real_and_dummy_frames)[:, 0]
+
+            if len(real_frames) != len(metadata):
+                raise ValueError(f"Video frame distribution and recorded metadata disagree in {chunks_path}")
+
+            # Copy captured rows intact. Only the timestamp is known for a missing frame.
+            if len(dummy_frames) > 0:
+                filled_metadata: np.ndarray = np.full((len(real_and_dummy_frames), metadata.shape[1]), np.nan)
+                filled_metadata[real_frames] = metadata
+                filled_metadata[dummy_frames, 0] = np.interp(dummy_frames, real_frames, metadata[:, 0])
+                metadata = filled_metadata
 
     # All input cases now share the same metadata matrix layout.
     if not isinstance(metadata, np.ndarray):
@@ -4032,8 +4007,7 @@ def world_metadata_from_chunks(recording_source: str | dict[str, np.ndarray | fl
     # Copy before converting timestamps so input arrays retain their original units.
     metadata = np.array(metadata, dtype=np.float64, copy=True)
 
-    # Keep the gap calculations in nanoseconds, then convert the completed
-    # timestamp column to seconds if requested.
+    # Convert the completed timestamp column to seconds if requested.
     if convert_to_seconds:
         metadata[:, 0] /= 10 ** 9
 

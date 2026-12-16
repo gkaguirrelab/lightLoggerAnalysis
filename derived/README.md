@@ -58,3 +58,26 @@ The top-level vectors `cameraScore` and `avgSceneLuminance` contain the fixed
 integrating-sphere calibration points. Interpolating between them in log10
 space maps analog-gain × digital-gain × exposure to average scene luminance in
 cd/m². The file also contains a top-level `README` describing this contract.
+
+## `cameraClockAlignment.mat`
+
+Section 8 of
+[`validatePythonTorsionTimelineAdjustment.ipynb`](../code/alignSensors/validatePythonTorsionTimelineAdjustment.ipynb)
+generates the MATLAB struct `cameraClockAlignment`. Its `GKA` and `Neon` fields
+describe each camera clock relative to the IMU. `lagMs` is the offset in
+milliseconds added to camera timestamps at the fit center. `driftMsPerMin`
+is the change in that offset in milliseconds per minute.
+
+The notebook takes the median of each metric across walking attempts for
+each subject, then averages those medians with equal weight per subject.
+All three subjects completed all three activities. The table shows how many
+of the 11 walking attempts each subject contributed to the estimates.
+
+| Subject | walkBiopond | walkIndoor | walkOutdoor | Total attempts |
+| --- | ---: | ---: | ---: | ---: |
+| FLIC_0020 | 2 | 2 | 1 | 5 |
+| FLIC_0052 | 1 | 1 | 1 | 3 |
+| FLIC_1059 | 1 | 1 | 1 | 3 |
+
+Rerun section 8 from the saved attempt CSV to regenerate the file without
+processing the videos.

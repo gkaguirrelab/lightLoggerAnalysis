@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 import cv2
+import h5py
 import numpy as np
 from scipy.integrate import cumulative_trapezoid
 import pandas as pd
@@ -552,11 +553,11 @@ def align_timestamps(
 
 
 def adjust_alignment_from_roll(
-    imu: pd.DataFrame,
+    imu: pd.DataFrame | h5py.Group,
     neon_world_timestamps: np.ndarray,
-    neon_world_frames: str | Path | np.ndarray | None,
+    neon_world_frames: str | Path | np.ndarray | h5py.Dataset | None,
     gka_world_timestamps: np.ndarray,
-    gka_world_frames: str | Path | np.ndarray | None,
+    gka_world_frames: str | Path | np.ndarray | h5py.Dataset | None,
     verbose: bool=True,
     *,
     reference: Literal["scene", "imu"]="scene",
@@ -580,12 +581,13 @@ def adjust_alignment_from_roll(
     """Adjust the alignment of the IMU and both world videos using head roll.
 
     Args:
-        imu: DataFrame from imu.csv with the original gyro y [deg/s] column
-            and an added gkaTime column containing aligned timestamps in seconds.
+        imu: DataFrame with gkaTime and gyro y [deg/s] columns, or an open
+            Neon/IMU group with commonTUncorrected and the gyroYDegS field
+            of its data dataset. Both inputs use aligned timestamps in seconds.
         neon_world_timestamps: One GKA timestamp in seconds per Neon scene frame.
-        neon_world_frames: Path to the Neon scene MP4 or a complete frame-first NumPy array.
+        neon_world_frames: Path to the Neon scene MP4, a frame-first NumPy array, or an HDF5 dataset.
         gka_world_timestamps: One GKA timestamp in seconds per GKA world frame.
-        gka_world_frames: Path to the GKA world AVI or a complete frame-first NumPy array.
+        gka_world_frames: Path to the GKA world AVI, a frame-first NumPy array, or an HDF5 dataset.
         verbose: Print the number of frames validated and the estimated clock corrections.
         reference: Clock to keep fixed, either the Neon scene camera or the IMU.
         scene_frame_step, world_frame_step: Compare frames this many indices apart.
@@ -600,7 +602,7 @@ def adjust_alignment_from_roll(
         segment_duration: Seconds of contiguous samples in a bootstrap segment.
         good_se_ms, poor_se_ms: Quality thresholds for the median standard error in ms.
         rotation: Reuse a previous result's rotation dictionary. Both videos can then be None.
-        buffer_size: Maximum number of consecutive grayscale frames queued per video.
+        buffer_size: Maximum number of grayscale frames queued when decoding a video path.
 
     Returns:
         A dictionary with the corrected timestamps (sceneTimeS, worldTimeS, imuTimeS),
@@ -608,15 +610,11 @@ def adjust_alignment_from_roll(
         (worldMinusSceneS), rotation measurements, uncertainty and calculation settings.
 
     Notes:
-        Each camera can independently supply a file or an array. Frame i
-        corresponds to timestamp i in that camera's GKA time vector.
+        Keep HDF5 files open for the entire call. Datasets are indexed one
+        frame at a time, with frame i corresponding to timestamp i.
         As in alignClocksFromRoll.m, scene refers to Neon and world refers to GKA.
         By default we keep the Neon scene timestamps fixed since gaze uses this clock.
     """
-
-    # Let's first do some validation checks of the input variables
-    if not isinstance(imu, pd.DataFrame):
-        raise TypeError(f"Expected imu to be a pandas DataFrame, got {type(imu)}")
 
     assert reference in ("scene", "imu"), f"Expected scene or imu, got {reference=}"
     assert time_range_s[0] <= time_range_s[1], f"Expected increasing limits, got {time_range_s=}"
@@ -625,13 +623,28 @@ def adjust_alignment_from_roll(
     for value in (scene_scale, world_scale, max_lag_s, block_duration, segment_duration, good_se_ms, poor_se_ms):
         assert np.isfinite(value) and value > 0, f"Expected a positive finite value, got {value}"
 
-    # Use the aligned time in seconds and the roll rate from the same IMU row.
-    for column in ("gkaTime", "gyro y [deg/s]"):
-        assert column in imu.columns, f"Missing {column} in IMU table with columns {imu.columns.tolist()}"
+    # Read only the timestamps and roll rate needed for each IMU sample.
+    imu_timestamps: np.ndarray
+    imu_roll_rate: np.ndarray
+    if isinstance(imu, h5py.Group):
+        for name in ("commonTUncorrected", "data"):
+            if not isinstance(imu.get(name), h5py.Dataset):
+                raise ValueError(f"Expected an IMU dataset at {imu.name}/{name}")
+        data: h5py.Dataset = imu["data"]
+        if "gyroYDegS" not in (data.dtype.names or ()):
+            raise ValueError(f"Missing gyroYDegS field in {data.name}")
+        imu_timestamps = imu["commonTUncorrected"][:].astype(float, copy=False)
+        imu_roll_rate = data.fields("gyroYDegS")[:].astype(float, copy=False)
+    elif isinstance(imu, pd.DataFrame):
+        for column in ("gkaTime", "gyro y [deg/s]"):
+            assert column in imu.columns, f"Missing {column} in IMU table with columns {imu.columns.tolist()}"
+        imu_timestamps = imu["gkaTime"].to_numpy(dtype=float)
+        imu_roll_rate = imu["gyro y [deg/s]"].to_numpy(dtype=float)
+    else:
+        raise TypeError(f"Expected imu to be a pandas DataFrame or HDF5 group, got {type(imu)}")
 
-    # Let's grab the timestamps and the roll rate from the table
-    imu_timestamps: np.ndarray = imu["gkaTime"].to_numpy(dtype=float)
-    imu_roll_rate: np.ndarray = imu["gyro y [deg/s]"].to_numpy(dtype=float)
+    if imu_roll_rate.ndim != 1 or imu_roll_rate.shape != imu_timestamps.shape:
+        raise ValueError(f"Expected one IMU roll rate per timestamp, got {imu_roll_rate.shape} and {imu_timestamps.shape}")
     assert np.all(np.isfinite(imu_roll_rate)), "IMU roll rates must be finite"
 
     # Check the timestamps for all three sensors before loading the frame buffers.
@@ -659,14 +672,12 @@ def adjust_alignment_from_roll(
         if sensor == "IMU" or rotation is not None:
             continue
 
-        # The videos may either be a path to a video or an array of frames
-        if not isinstance(frames, (str, Path, np.ndarray)):
-            raise TypeError(f"Expected a path or NumPy array for {sensor} frames, got {type(frames)}")
+        # Arrays and open HDF5 datasets expose the frame count without decoding the video.
+        if not isinstance(frames, (str, Path, np.ndarray, h5py.Dataset)):
+            raise TypeError(f"Expected a path, NumPy array or HDF5 dataset for {sensor} frames, got {type(frames)}")
 
-        # Each camera needs one timestamp per frame. Arrays already contain the
-        # entire video, so only file inputs need to be loaded in buffers below.
-        num_frames: int = 0
-        if isinstance(frames, np.ndarray):
+        num_frames: int
+        if isinstance(frames, (np.ndarray, h5py.Dataset)):
             assert frames.ndim > 0, f"Expected a frame axis for {sensor}, got {frames.shape=}"
             num_frames = len(frames)
         else:
@@ -713,7 +724,7 @@ def adjust_alignment_from_roll(
         # For arrays that aren't already 8-bit, use one brightness range
         # across the video so the same features stay visible between frames.
         limits: np.ndarray | None = None
-        if isinstance(frames, np.ndarray) and frames.dtype != np.uint8:
+        if isinstance(frames, (np.ndarray, h5py.Dataset)) and frames.dtype != np.uint8:
             limits = _video_brightness_limits(frames, frame_indices)
 
         detector = cv2.ORB_create(nfeatures=2 * num_features, nlevels=4)
@@ -721,7 +732,7 @@ def adjust_alignment_from_roll(
         previous_features = None
         with ThreadPoolExecutor(max_workers=1) as executor:
             producer = None
-            if not isinstance(frames, np.ndarray):
+            if isinstance(frames, (str, Path)):
                 # Decode from frame zero, even for a later time window, to avoid MP4 seeks.
                 video_path = str(Path(frames).expanduser())
                 frame_queue = Queue(maxsize=buffer_size)
@@ -842,7 +853,7 @@ def adjust_alignment_from_roll(
     }
 
 
-def _video_brightness_limits(frames: np.ndarray, frame_indices: np.ndarray) -> np.ndarray:
+def _video_brightness_limits(frames: np.ndarray | h5py.Dataset, frame_indices: np.ndarray) -> np.ndarray:
     """Estimate the 1st and 99th percentiles using 25 frames spread across the video."""
     samples: list[np.ndarray] = []
     for index in np.floor(np.linspace(0, len(frame_indices) - 1, 25) + 0.5).astype(int):

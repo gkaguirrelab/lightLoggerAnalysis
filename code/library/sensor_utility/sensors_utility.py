@@ -94,26 +94,35 @@ def group_sensors_files(recording_path: str | Path) -> dict[str, list[tuple[str,
     }
 
 
-def hdf5_field_name(name: str) -> str:
-    """Convert a source key or CSV header to a camelCase HDF5 field name.
+def string_to_hdf5_field_name(name: str) -> str:
+    """Convert a CSV header or metadata key to a camelCase HDF5 field name.
 
     Args:
-        name: Source label, optionally containing separators or bracketed units.
+        name: Source string, including any units or separators.
 
     Returns:
-        A field name such as timestampNs, gazeXPx, or worldRgbScalars.
-        Numbered entries keep their numeric names.
+        The field name with units retained and separators removed. For example,
+        "gyro y [deg/s]" becomes "gyroYDegS". Numeric keys keep their digits.
+
+    Raises:
+        ValueError: The string contains no ASCII letters or digits.
     """
-    words = re.findall(r"[a-zA-Z0-9]+", name)
+    # Split on punctuation and whitespace so a slash in a unit cannot create
+    # an unintended HDF5 subgroup. For example, "deg/s" gives ["deg", "s"].
+    words: list[str] = re.findall(r"[a-zA-Z0-9]+", name)
     if not words:
         raise ValueError(f"Empty HDF5 field name for {name!r}")
 
-    first = words[0]
-    result = first.lower() if first.isupper() else first[:1].lower() + first[1:]
+    # Lowercase leading acronyms such as IMU, but preserve internal capitals
+    # in existing field names such as commonTCorrected.
+    first: str = words[0]
+    result: str = first.lower() if first.isupper() else first[0].lower() + first[1:]
+
+    # Capitalize subsequent words, treating acronyms as words (RGB becomes Rgb).
     for word in words[1:]:
         if word.isupper():
             word = word.lower()
-        result += word[:1].upper() + word[1:]
+        result += word[0].upper() + word[1:]
     return result
 
 
@@ -142,7 +151,7 @@ def _write_hdf5_metadata(group: h5py.Group, values: dict[str, object]) -> None:
     # Examples below assume group is the file's /metadata group.
     # Handle one named dictionary entry at a time.
     for source_name, value in values.items():
-        name: str = hdf5_field_name(source_name)
+        name: str = string_to_hdf5_field_name(source_name)
         # Nested dictionaries need a container rather than an array dataset.
         # {"calibration": {"gain": 2.0}} -> /metadata/calibration/gain = 2.0
         if isinstance(value, dict):
