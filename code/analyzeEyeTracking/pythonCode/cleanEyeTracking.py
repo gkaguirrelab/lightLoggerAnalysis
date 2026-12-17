@@ -818,8 +818,10 @@ def clean_eye_data(
         two columns are elapsed time in seconds and the original Neon gaze
         timestamp in int64 nanoseconds. Time zero is the first retained gaze
         sample. The remaining columns contain pupil diameter, average eyelid
-        opening, left-minus-right eyelid opening (mm), gaze x and y (px), ocular torsion (degrees), and the
-        padded, merged blink mask used to exclude gaze before interpolation.
+        opening, left-minus-right eyelid opening (mm), gaze x and y (px), ocular
+        torsion (degrees), and two Boolean masks. "blink" marks the original
+        Neon blink intervals. "obscured" includes inferred blinks, padding and
+        merged gaps used to exclude gaze before interpolation.
 
     Raises:
         ValueError: Invalid window sizes, negative padding or gaps, invalid or
@@ -1342,8 +1344,7 @@ def clean_eye_data(
     )
 
 
-    # Mark the original recorded blinks separately so the plot can compare
-    # them with the additional blinks found by the cleaner.
+    # Keep the original Neon blink intervals on the same timeline as the cleaned gaze.
     raw_blinks: np.ndarray = np.zeros(len(valid_gaze_timestamps_ns), dtype=bool)
     for start_ns, end_ns in zip(blink_start_timestamps_ns, blink_end_timestamps_ns):
 
@@ -1439,7 +1440,8 @@ def clean_eye_data(
         "gaze x [px]": smoothed_final_data[:, 3],
         "gaze y [px]": smoothed_final_data[:, 4],
         "torsion [deg]": torsion_deg,
-        "blink": merged_blinks,
+        "blink": raw_blinks,
+        "obscured": merged_blinks,
     })
 
     return cleaned_data, metadata
@@ -1550,7 +1552,7 @@ def _plot_summary(
         # source separately to show why those samples were marked.
         axes[6].fill_between(
             time, event_masks["Merged Blink Mask"].astype(float),
-            color=(0.85, 0.90, 1.0), label="Merged Blink Mask",
+            color=(0.85, 0.90, 1.0), label="Obscured",
         )
         event_colors: tuple[tuple[str, str], ...] = (
             ("Inferred (Pupil)", "r"),

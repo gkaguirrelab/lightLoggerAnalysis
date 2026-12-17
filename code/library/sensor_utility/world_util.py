@@ -4655,8 +4655,8 @@ def compute_foveated_opponent_map(
             incompatible shape.
 
     Notes:
-        Nonfinite gaze produces a NaN map; finite gaze is clipped to the camera
-        bounds. Coverage outside the camera remains NaN and signed opponent
+        Each missing gaze coordinate defaults to the image center. Gaze is clipped
+        to the camera bounds. Coverage outside the camera remains NaN and signed opponent
         responses are never clipped. Center fixation follows the MATLAB demo's
         (320, 240) convention for 640-by-480 frames. Scene balancing preserves
         MATLAB's NaN/Inf behavior for degenerate scenes.
@@ -4708,6 +4708,9 @@ def compute_foveated_opponent_map(
     if not shared_fixation and gaze.shape != (len(frames), 2):
         raise ValueError("Gaze must be an (X, Y) pair or one pixel pair per frame")
 
+    # If either gaze coordinate is missing, use the center of the image for that coordinate.
+    gaze = np.where(np.isnan(gaze), (width / 2, height / 2), gaze)
+
     # Construct the default horizontal angular grid when none was supplied.
     azimuth = np.asarray(WORLD_OPPONENT_ANGLES if azimuth is None else azimuth, dtype=float)
 
@@ -4752,11 +4755,7 @@ def compute_foveated_opponent_map(
     for index, frame in enumerate(frames):
         xy = gaze if shared_fixation else gaze[index]
 
-        # Leave the preallocated NaN output for frames lacking finite gaze.
-        if not np.all(np.isfinite(xy)):
-            continue
-
-        # Clamp finite gaze coordinates to the calibrated sensor bounds.
+        # Clamp gaze coordinates to the calibrated sensor bounds.
         gx: float
         gy: float
         gx, gy = np.clip(xy, (1, 1), (width, height))

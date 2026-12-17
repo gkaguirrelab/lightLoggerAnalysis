@@ -207,9 +207,9 @@ def _write_hdf5_metadata(group: h5py.Group, values: dict[str, object]) -> None:
 
 
 def _process_raw_world_helper(
+    processed_filepath: str | Path,
     recording_metadata: dict,
     files: list[tuple[str | Path, str | Path]],
-    world_filepath: str | Path,
     gaze_xy_px: np.ndarray,
     age: int | None = None,
     chunk_range: tuple[int | None, int | None] = (0, None),
@@ -222,10 +222,10 @@ def _process_raw_world_helper(
     """Transform the full world recording into one compressed native HDF5 file.
 
     Args:
+        processed_filepath: Destination HDF5 filename for the processed world recording. Parent directories are created.
         recording_metadata: Configuration from config.pkl; requires a finite positive world FPS
             at ["sensors"]["W"]["sensor_mode"]["fps"].
         files: Pairs of string or Path filenames. Ordered (metadata .npy path, frame-buffer .npy path) pairs.
-        world_filepath: Destination HDF5 filename for the processed world recording. Parent directories are created.
         age: Optional participant age forwarded to the transformation, currently unused.
         gaze_xy_px: One row of one-based camera pixel X/Y coordinates per world frame
             in the full recording, in chunk and frame order.
@@ -233,8 +233,7 @@ def _process_raw_world_helper(
             the same order as gaze. None uses zero torsion throughout.
         chunk_range: Zero-based (start, stop) chunk indices; stop is exclusive.
             None means the beginning/end. The range must cover all world chunks.
-        overwrite_existing: Replace the entire output file when True. Otherwise,
-            skip a completed file or rebuild an incomplete file from the beginning.
+        overwrite_existing: Rebuild the processed world groups even if the recording is complete.
         verbose: Show progress over input chunk pairs.
         n_workers: Imputation worker count, default WORLD_IMPUTATION_WORKERS (6).
         demosaic_n_workers: Independent demosaicing worker count, default
@@ -244,22 +243,24 @@ def _process_raw_world_helper(
     Returns:
         None. Writes the following layout, where N is the number of stored world frames.
 
-        W/transformed.hdf5  [attribute: completed]
-        |-- data/
-        |   |-- frames                         (N, azimuth, elevation, post-receptoral channel)
-        |   |-- averageFrames                 (N, 3) spatial RGB means
-        |   |-- coneWeights                   (N, 3)
-        |   |-- sceneIlluminance              (N,) lux
-        |   |-- nFloor                        (N, 3) imputed floor counts in RGB order
-        |   `-- nCeiling                      (N, 3) imputed ceiling counts in RGB order
+        GKA/worldProcessed/
+        |-- commonTUncorrected            (N,) seconds
+        |-- commonTCorrected              (N,) seconds
+        |-- frames                         (N, azimuth, elevation, post-receptoral channel)
+        |-- averageFrames                 (N, 3) spatial RGB means
+        |-- coneWeights                   (N, 3)
+        |-- sceneIlluminance              (N,) lux
+        |-- nFloor                        (N, 3) imputed floor counts in RGB order
+        `-- nCeiling                      (N, 3) imputed ceiling counts in RGB order
+
+        metadata/GKA/worldProcessed/
         |-- agcSettings/
         |   |-- analogGain                          (N,) analog gain
         |   |-- digitalGain                          (N,) digital gain
         |   |-- exposure                       (N,)
         |   `-- timestamps                     (N,) raw nanoseconds
-        `-- metadata/
-            |-- fps                            scalar from config.pkl
-            `-- ...                            calibration and settings from chunk zero
+        |-- fps                            scalar from config.pkl
+        `-- ...                            calibration and settings from chunk zero
 
         Frames retain float64 precision, signed values and NaNs.
 
@@ -273,21 +274,24 @@ def _process_raw_world_helper(
         OSError: Input arrays cannot be read or the HDF5 file cannot be written.
 
     Notes:
-        The root completed attribute becomes True only after all selected chunks
-        are written. Exceptions close the file and pool; partial files remain
-        marked incomplete. Each chunk is flushed before processing the next.
+        Rebuild only the processed world groups on retry. Each chunk is flushed before processing the next.
         Script callers using worker processes need an if __name__ == "__main__"
         guard. Worker benchmarks are recorded in tmp/benchmark_imputation_workers.json
         and tmp/benchmark_demosaic_large_buffers.json.
     """
+
+    if not overwrite_existing and _is_hdf5_complete(processed_filepath):
+        return
 
     # Get the FPS the world captured at. We get this from the metadata file saved with the recording
     world_fps: float = float(recording_metadata["sensors"]["W"]["sensor_mode"]["fps"])
     if not np.isfinite(world_fps) or world_fps <= 0:
         raise ValueError("World camera FPS in config.pkl must be finite and positive.")
 
-    # Count all frames in the recording without loading the frame buffers into memory.
-    total_frames: int = sum(len(np.load(path, mmap_mode="r")) for _, path in files)
+    # Only count the real frames since we don't process the dummy frames.
+    recording_path: Path = Path(files[0][0]).parent
+    real_frames: np.ndarray = world_util.generate_real_dummy_frame_distribution(str(recording_path))
+    total_frames: int = int(real_frames.sum())
 
     # Each world frame in the full recording needs its own X/Y gaze pair.
     gaze: np.ndarray = np.asarray(gaze_xy_px, dtype=float)
@@ -306,19 +310,8 @@ def _process_raw_world_helper(
     if (start_chunk is not None and start_chunk > 0) or (end_chunk is not None and end_chunk < len(files)):
         raise NotImplementedError("World processing currently requires the full recording.")
 
-    # Check whether we can reuse the world output from a previous run.
-    output_exists: bool = os.path.exists(world_filepath)
-    if output_exists and not overwrite_existing:
-        completed: bool = False
-        with h5py.File(world_filepath, "r") as existing:
-            completed = bool(existing.attrs.get("completed", False)) and "data/averageFrames" in existing
-
-        # Skip a completed recording. If the previous run was interrupted, rebuild it below.
-        if completed:
-            return
-
     # Make the path to the output file if it does not already exist
-    Path(world_filepath).parent.mkdir(parents=True, exist_ok=True)
+    Path(processed_filepath).parent.mkdir(parents=True, exist_ok=True)
 
     # Add a progress bar to the chunk iterator when verbose output is enabled.
     file_iterator: Iterable[tuple[str | Path, str | Path]] = files
@@ -329,16 +322,17 @@ def _process_raw_world_helper(
             desc="Processing world chunks",
         )
 
-    # "w" creates a new output or clears the existing one for reprocessing.
-    with h5py.File(world_filepath, "w") as output:
-        # We mark the output as not completed to start with as a flag there
-        # is still procesing to do with it
-        output.attrs["completed"] = False
+    with h5py.File(processed_filepath, "a") as processed_file:
+        processed_file.attrs["completed"] = False
 
-        # Create groups which we will populate with datasets later
-        data_group: h5py.Group = output.create_group("data")
-        agc_group: h5py.Group = output.create_group("agcSettings")
-        metadata_group: h5py.Group = output.create_group("metadata")
+        # Rebuild only the world data if a previous run was interrupted.
+        for path in ("W", "GKA/worldProcessed", "metadata/GKA/worldProcessed"):
+            if path in processed_file:
+                del processed_file[path]
+
+        data_group: h5py.Group = processed_file.create_group("GKA/worldProcessed")
+        metadata_group: h5py.Group = processed_file.create_group("metadata/GKA/worldProcessed")
+        agc_group: h5py.Group = metadata_group.create_group("agcSettings")
 
         # Keep track of how many frames we have written
         frames_written: int = 0
@@ -518,7 +512,7 @@ def _process_raw_world_helper(
                 frames_written = end_frame
 
                 # Flush HDF5 buffers to the file without closing it; the OS may still cache writes.
-                output.flush()
+                processed_file.flush()
 
                 # Drop every reference to this large result before processing the next buffer.
                 del transformed_data, data_and_processing_metadata, frame_buffer, metadata_buffer, agc_settings
@@ -528,33 +522,35 @@ def _process_raw_world_helper(
             raise ValueError("No nonempty world chunks selected; no transformed data written")
 
         # Check that each expected group exists in the output file.
-        for group_name in ("data", "agcSettings", "metadata"):
-            assert isinstance(output.get(group_name), h5py.Group), f"Expected an HDF5 group at /{group_name}."
+        for group_name in ("GKA/worldProcessed", "metadata/GKA/worldProcessed", "metadata/GKA/worldProcessed/agcSettings"):
+            assert isinstance(processed_file.get(group_name), h5py.Group), f"Expected an HDF5 group at /{group_name}."
 
         # Assert that we wrote the total number of target frames to the hdf5
         assert frames_written == total_frames, f"Wrote {frames_written} of {total_frames} world frames."
 
+        # Use the same frames we matched to gaze, skipping the blank frames in the intermediate video.
+        world: h5py.Group = processed_file["GKA/worldVideo"]
+        for name in ("commonTUncorrected", "commonTCorrected"):
+            data_group.create_dataset(name, data=world[name][:][real_frames])
+
         # Ensure all of the data that uses this number have the correct number of values too
-        for name in ("frames", "averageFrames", "coneWeights", "sceneIlluminance", "nFloor", "nCeiling"):
-            assert len(data_group[name]) == total_frames, f"Expected {total_frames} rows in data/{name}."
+        for name in ("frames", "averageFrames", "coneWeights", "sceneIlluminance", "nFloor", "nCeiling",
+                     "commonTUncorrected", "commonTCorrected"):
+            assert len(data_group[name]) == total_frames, f"Expected {total_frames} rows in {data_group.name}/{name}."
         for name in ("analogGain", "digitalGain", "exposure", "timestamps"):
-            assert agc_group[name].shape == (total_frames,), f"Expected {total_frames} values in agcSettings/{name}."
+            assert agc_group[name].shape == (total_frames,), f"Expected {total_frames} values in {agc_group.name}/{name}."
 
-        # Check that the first chunk supplied the recording metadata before marking the file complete.
+        # Check the FPS saved with the first chunk.
         assert metadata_group["fps"][()] == world_fps, "Saved world FPS differs from the recording FPS."
-        
-        # Otherwise, we are okay to call this processing done
-        output.attrs["completed"] = True
-        return
 
+    return
 
 
 def _process_raw_ms_helper(
+    processed_filepath: str | Path,
     recording_metadata: dict,
     ms_files: list[tuple[str | Path, str | Path]],
     world_files: list[tuple[str | Path, str | Path]],
-    world_filepath: str | Path,
-    ms_filepath: str | Path,
     chunk_range: tuple[int | None, int | None] = (0, None),
     overwrite_existing: bool = False,
     verbose: bool = False,
@@ -569,18 +565,16 @@ def _process_raw_ms_helper(
     """Fit joint MS/camera spectra and append chunks to one native HDF5 file.
 
     Args:
+        processed_filepath: Shared HDF5 file containing world timestamps and RGB averages from the world helper.
         recording_metadata: Configuration from config.pkl, accepted for parity with world
             processing and future metadata support; currently unused.
         ms_files: Pairs of string or Path filenames. Ordered (timestamp .npy path, reading-buffer .npy path) pairs.
             Each timestamp array flattens to (N,) in seconds on the world
             recording clock. Each reading buffer has shape (N, channels), with
             the first seven columns containing AS7341 F1-F7 measurements.
-        world_filepath: Completed world HDF5 file containing frame timestamps and RGB averages.
-        ms_filepath: Destination HDF5 filename for the MS recording. Parent directories are created.
         chunk_range: Zero-based (start, stop) chunk indices, stop exclusive;
             None means beginning/end. Defaults to all chunks.
-        overwrite_existing: Replace the entire MS HDF5 file when True; otherwise skip a
-            completed file and rebuild an incomplete one.
+        overwrite_existing: Rebuild the processed MS groups even if the recording is complete.
         verbose: Show progress over input chunk pairs.
         compression_level: Gzip compression level (0-9), default 4.
         base_alpha: Joint-fit smoothness strength; defaults to the MATLAB model setting.
@@ -595,25 +589,27 @@ def _process_raw_ms_helper(
         None. Writes the following layout, where N is the number of MS readings
         and L is the number of wavelengths.
 
-        M/transformed.hdf5  [attribute: completed]
+        GKA/MSProcessed/
+        |-- commonTUncorrected            (N,) seconds
+        |-- commonTCorrected              (N,) seconds
         |-- timestamps                         (N,) seconds
-        |-- data/
-        |   |-- counts                         (N, channels) raw MS counts
-        |   |-- illuminance/
-        |   |   |-- lux                        (N,) photopic illuminance in lux
-        |   |   `-- melanopicEdi              (N,) melanopic EDI in lux
-        |   |-- spectrum/
-        |   |   |-- radiance                   (N, L) spectral radiance in W/m²/sr/nm
-        |   |   `-- S                          (3,) start nm, step nm, wavelength count
-        |   `-- fit/
-        |       |-- fVal                       (N,) Euclidean norm of the ten residuals
-        |       `-- fitErrors                  (N, 10) observed minus predicted, F1-F7 then RGB
-        `-- metadata/
-            |-- meanCameraRgb                (N, 3) window-mean RGB
-            |-- worldFrameIndexBounds       (N, 2) zero-based [start, stop) world rows
-            |-- worldFrameCounts             (N,) frames per window
-            |-- msReadingBounds              (N, 2) window bounds in seconds
-            `-- ...                            fixed calibration, estimator and window settings
+        |-- counts                         (N, channels) raw MS counts
+        |-- illuminance/
+        |   |-- lux                        (N,) photopic illuminance in lux
+        |   `-- melanopicEdi              (N,) melanopic EDI in lux
+        |-- spectrum/
+        |   |-- radiance                   (N, L) spectral radiance in W/m²/sr/nm
+        |   `-- S                          (3,) start nm, step nm, wavelength count
+        `-- fit/
+            |-- fVal                       (N,) Euclidean norm of the ten residuals
+            `-- fitErrors                  (N, 10) observed minus predicted, F1-F7 then RGB
+
+        metadata/GKA/MSProcessed/  [attribute: msTimeOffsetS]
+        |-- meanCameraRgb                (N, 3) window-mean RGB
+        |-- worldFrameIndexBounds       (N, 2) zero-based [start, stop) world rows
+        |-- worldFrameCounts             (N,) frames per window
+        |-- msReadingBounds              (N, 2) window bounds in seconds
+        `-- ...                            fixed calibration, estimator and window settings
 
     Raises:
         AssertionError: A covered MS window has nonfinite averaged RGB, or the saved
@@ -636,9 +632,11 @@ def _process_raw_ms_helper(
         Windows without world frames retain their rows with NaN spectra and fit
         diagnostics. Invalid measurements in covered windows still cause errors.
         Per-reading arrays use extendible chunks, the requested gzip level, and shuffle.
-        S and constant fit metadata are written once. completed=True is set only
-        after all selected chunks have been appended. Incomplete outputs are rebuilt on retry.
+        S and constant fit metadata are written once. Rebuild only the processed MS groups on retry.
     """
+
+    if not overwrite_existing and _is_hdf5_complete(processed_filepath):
+        return
 
     # Get the range of MS chunks to process.
     start_chunk: int | None
@@ -651,23 +649,7 @@ def _process_raw_ms_helper(
     # Convert the MS calibration offset from milliseconds to seconds.
     ms_offset_s: float = ms_util.MS_TIME_OFFSET / 1000
 
-    # Check whether we can reuse the MS output from a previous run.
-    output_exists: bool = os.path.exists(ms_filepath)
-    if output_exists and not overwrite_existing:
-        completed: bool = False
-        with h5py.File(ms_filepath, "r") as existing:
-            completed = bool(existing.attrs.get("completed", False))
-            # Rebuild older fits that used uncorrected times or the previous data layout.
-            if existing.attrs.get("msTimeOffsetS") != ms_offset_s or "data/spectrum/S" not in existing:
-                completed = False
-
-
-        # Skip a completed recording. If the previous run was interrupted, rebuild it below.
-        if completed:
-            return
-
-    # Ensure the minispectrometer output directory exists.
-    Path(ms_filepath).parent.mkdir(parents=True, exist_ok=True)
+    Path(processed_filepath).parent.mkdir(parents=True, exist_ok=True)
 
     # Add a progress bar to the chunk iterator when verbose output is enabled.
     file_iterator: Iterable[tuple[str | Path, str | Path]] = ms_files
@@ -681,383 +663,481 @@ def _process_raw_ms_helper(
     if not world_files:
         raise ValueError("Joint spectral reconstruction requires world files")
 
-    with h5py.File(world_filepath, "r") as world:
-        # The world processing must be done at this point to be considered
-        # ready to process the MS
-        if not world.attrs.get("completed", False):
-            raise ValueError(f"Incomplete world output: {world_filepath}")
+    with h5py.File(processed_filepath, "a") as processed_file:
+        processed_file.attrs["completed"] = False
 
-        # Load in the world timestsamps. We will need this to calculate what
-        # world timestamps overlap with each MS reading
-        world_timestamps: np.ndarray = world["agcSettings/timestamps"][:] * WORLD_NANOSECONDS_TO_SECONDS
+        # Find the world frames that overlap each MS reading.
+        timestamp_path: str = "metadata/GKA/worldProcessed/agcSettings/timestamps"
+        average_path: str = "GKA/worldProcessed/averageFrames"
+        if timestamp_path not in processed_file or average_path not in processed_file:
+            raise ValueError(f"Missing world timestamps or RGB averages in {processed_filepath}")
+
+        world_timestamps: np.ndarray = processed_file[timestamp_path][:] * WORLD_NANOSECONDS_TO_SECONDS
 
         # Ensure nothing weird is happening with the world tiemstamps
         if not np.all(np.isfinite(world_timestamps)) or np.any(np.diff(world_timestamps) <= 0):
             raise ValueError("World timestamps must be finite and strictly increasing")
 
         # We will only load in the precomputed averages so processing is faster
-        average_frames: h5py.Dataset = world["data/averageFrames"]
+        average_frames: h5py.Dataset = processed_file[average_path]
 
         # Ensure the sahpe is NFrames, color1, color2, color3
         if average_frames.shape != (len(world_timestamps), 3):
             raise ValueError("World averages must have one RGB row per timestamp")
 
-        # "w" creates a new MS output or clears the existing one for reprocessing.
-        with h5py.File(ms_filepath, "w") as output:
-            # Initialize the output for this HDF5 file, we will have a data group
-            # and a metadata group
-            output.attrs["completed"] = False
-            output.attrs["msTimeOffsetS"] = ms_offset_s
-            data_group: h5py.Group = output.create_group("data")
-            spectrum_group: h5py.Group = data_group.create_group("spectrum")
-            data_group.create_group("fit")
-            illuminance_group: h5py.Group = data_group.create_group("illuminance")
-            illuminance_group.attrs["units"] = "lux"
-            metadata_group: h5py.Group = output.create_group("metadata")
+        # Keep the world data while rebuilding the MS results.
+        for path in ("M", "GKA/MSProcessed", "metadata/GKA/MSProcessed"):
+            if path in processed_file:
+                del processed_file[path]
 
-            # Track the next output row as successive MS chunks are appended.
-            readings_written: int = 0
+        data_group: h5py.Group = processed_file.create_group("GKA/MSProcessed")
+        metadata_group: h5py.Group = processed_file.create_group("metadata/GKA/MSProcessed")
+        metadata_group.attrs["msTimeOffsetS"] = ms_offset_s
+        spectrum_group: h5py.Group = data_group.create_group("spectrum")
+        data_group.create_group("fit")
+        illuminance_group: h5py.Group = data_group.create_group("illuminance")
+        illuminance_group.attrs["units"] = "lux"
 
-            # Carry the last processed timestamp across readings and chunk boundaries.
-            # None means there is no earlier reading; zero is a valid timestamp.
-            previous_timestamp: float | None = None
+        # Track the next output row as successive MS chunks are appended.
+        readings_written: int = 0
 
-            # When starting partway through a recording, use the last timestamp
-            # from the immediately preceding chunk.
-            if 0 < start_chunk < len(ms_files):
-                previous_path = ms_files[start_chunk - 1][0]
-                previous_chunk_timestamps: np.ndarray = np.load(
-                    previous_path
-                ).reshape(-1)
-                if len(previous_chunk_timestamps) == 0:
-                    raise ValueError("The chunk preceding start_chunk has no MS timestamps")
+        # If we skipped any MS chunks, skip those same readings in the intermediate timestamps.
+        first_reading: int = sum(
+            np.load(path, mmap_mode="r").size for path, _ in ms_files[:max(0, start_chunk)]
+        )
+        ms: h5py.Group = processed_file["GKA/MS"]
 
-                if not np.all(np.isfinite(previous_chunk_timestamps)) or np.any(np.diff(previous_chunk_timestamps) <= 0):
-                    raise ValueError(f"MS timestamps must be finite and increasing: {previous_path}")
+        # Carry the last processed timestamp across readings and chunk boundaries.
+        # None means there is no earlier reading; zero is a valid timestamp.
+        previous_timestamp: float | None = None
 
-                previous_timestamp = float(previous_chunk_timestamps[-1]) + ms_offset_s
-                del previous_chunk_timestamps
+        # When starting partway through a recording, use the last timestamp
+        # from the immediately preceding chunk.
+        if 0 < start_chunk < len(ms_files):
+            previous_path = ms_files[start_chunk - 1][0]
+            previous_chunk_timestamps: np.ndarray = np.load(
+                previous_path
+            ).reshape(-1)
+            if len(previous_chunk_timestamps) == 0:
+                raise ValueError("The chunk preceding start_chunk has no MS timestamps")
 
-            # Load, fit, and save one MS chunk at a time to keep memory use bounded.
-            for chunk_number, (metadata_path, data_path) in enumerate(file_iterator):
+            if not np.all(np.isfinite(previous_chunk_timestamps)) or np.any(np.diff(previous_chunk_timestamps) <= 0):
+                raise ValueError(f"MS timestamps must be finite and increasing: {previous_path}")
 
-                # Skip ms_files not in the desired range
-                if chunk_number not in desired_chunk_range:
-                    continue
+            previous_timestamp = float(previous_chunk_timestamps[-1]) + ms_offset_s
+            del previous_chunk_timestamps
 
-                # Load the timestamps and their associated minispectrometer readings.
-                timestamps: np.ndarray = np.load(metadata_path).reshape(-1).astype(np.float64) + ms_offset_s
-                reading_buffer: np.ndarray = np.load(data_path)
+        # Load, fit, and save one MS chunk at a time to keep memory use bounded.
+        for chunk_number, (metadata_path, data_path) in enumerate(file_iterator):
 
-                # Every reading must have a timestamp, including in empty chunks.
-                if len(timestamps) != len(reading_buffer):
-                    raise ValueError(f"MS timestamp/reading count mismatch: {data_path}")
+            # Skip ms_files not in the desired range
+            if chunk_number not in desired_chunk_range:
+                continue
 
-                # Skip an empty chunk
-                if len(timestamps) == 0:
-                    continue
+            # Load the timestamps and their associated minispectrometer readings.
+            timestamps: np.ndarray = np.load(metadata_path).reshape(-1).astype(np.float64) + ms_offset_s
+            reading_buffer: np.ndarray = np.load(data_path)
 
-                # Ensure nothing weird is going on with the timestamps of the MS
-                if not np.all(np.isfinite(timestamps)) or np.any(np.diff(timestamps) <= 0):
-                    raise ValueError(f"MS timestamps must be finite and increasing: {metadata_path}")
+            # Every reading must have a timestamp, including in empty chunks.
+            if len(timestamps) != len(reading_buffer):
+                raise ValueError(f"MS timestamp/reading count mismatch: {data_path}")
 
-                # Preserve every raw channel for fitting and later inspection.
-                assert reading_buffer.ndim == 2, (
-                    f"MS readings must be two-dimensional; got {reading_buffer.shape}: {data_path}"
+            # Skip an empty chunk
+            if len(timestamps) == 0:
+                continue
+
+            # Ensure nothing weird is going on with the timestamps of the MS
+            if not np.all(np.isfinite(timestamps)) or np.any(np.diff(timestamps) <= 0):
+                raise ValueError(f"MS timestamps must be finite and increasing: {metadata_path}")
+
+            # Preserve every raw channel for fitting and later inspection.
+            assert reading_buffer.ndim == 2, (
+                f"MS readings must be two-dimensional; got {reading_buffer.shape}: {data_path}"
+            )
+            assert reading_buffer.shape[1] >= ms_util.MS_AS_CHANNELS, (
+                f"MS readings require at least {ms_util.MS_AS_CHANNELS} AS channels; "
+                f"got {reading_buffer.shape[1]}: {data_path}"
+            )
+
+            # Joint-spectrum lux and melanopic EDI are populated after fitting below.
+            # Missing camera coverage leaves these estimates NaN, like the spectrum.
+            illuminance_lux: np.ndarray = np.full(len(timestamps), np.nan)
+            melanopic_edi: np.ndarray = np.full(len(timestamps), np.nan)
+
+            # For each reading in this buffer, find its first world frame and the index just
+            # after its last frame. world_frame_index_bounds is (N, 2), using global world row indices.
+            world_frame_index_bounds: np.ndarray = np.empty((len(timestamps), 2), dtype=np.int64)
+            ms_reading_bounds: np.ndarray = np.empty((len(timestamps), 2), dtype=float)
+
+            # Iterate over the reading num and current time for this reading
+            for reading_index, current_time in enumerate(timestamps):
+
+                next_time: float | None = None
+
+                # At the last reading, we have to read into the next chunk to get the timestamp
+                if reading_index == len(timestamps) - 1:
+                    # Read only the immediately following chunk, if one exists.
+                    if chunk_number + 1 < len(ms_files):
+                        next_chunk_timestamps: np.ndarray = np.load(
+                            ms_files[chunk_number + 1][0]
+                        ).reshape(-1)
+
+                        # Make sure nothing weird has gone on with them
+                        if len(next_chunk_timestamps) > 0:
+                            if not np.all(np.isfinite(next_chunk_timestamps)) or np.any(np.diff(next_chunk_timestamps) <= 0):
+                                raise ValueError(f"MS timestamps must be finite and increasing: {ms_files[chunk_number + 1][0]}")
+                            next_time = float(next_chunk_timestamps[0]) + ms_offset_s
+                        elif chunk_number + 1 != len(ms_files) - 1:
+                            raise ValueError("Only the final MS chunk can be empty")
+
+                        del next_chunk_timestamps
+
+                # Otherwise, inside the chunk we just look at the next timestamp
+                else:
+                    # Inside the chunk, the next timestamp is already in memory.
+                    next_time = float(timestamps[reading_index + 1])
+
+                # Define the camera averaging window associated with this MS reading.
+                # The camera samples more frequently than the MS sensor, so several
+                # world frames contribute to the RGB average paired with one MS row.
+                # We assign frames using the halfway points between neighboring MS
+                # timestamps: these separate frames nearest to this reading from
+                # frames nearest to the previous or next reading.
+                #
+                # Example: for MS timestamps [5, 15, 25] seconds, the reading at
+                # 15 seconds gets a window from 10 to 20 seconds. Our searches below
+                # use (10, 20]: exclude a world frame at 10, include one at 20.
+                # This assigns a frame exactly at a shared midpoint to the earlier
+                # MS reading, avoiding double-counting it in adjacent windows.
+                #
+                # Each reading gets its own window; there is no fixed window width.
+                # For irregular MS times [5, 15, 35], the reading at 15 instead
+                # uses (10, 25]. Neighbors can come from adjacent chunk files;
+                # splitting a recording into files must not change these windows.
+                #
+                # At the recording edges, there may be no previous or next reading.
+                # We use -inf or +inf for that missing boundary so the search includes
+                # the available world frames at that edge; it creates no extra frames.
+                # This is a nearest-timestamp averaging convention, not a measurement
+                # of the MS sensor's actual integration/exposure interval.
+                #
+                # First calculate these time bounds in seconds, save them in
+                # ms_reading_bounds, then search the sorted world timestamps to get
+                # world_frame_index_bounds. Those indices select the saved RGB rows
+                # that will be averaged before fitting this reading's spectrum.
+
+                # The lower bound is halfway between the previous and current MS times.
+                # Example: previous=5 s and current=15 s gives a lower bound of 10 s.
+                left_time: float
+                if previous_timestamp is None:
+                    # This is the first MS reading: impose no lower time limit.
+                    # The world timestamp search will therefore start at frame index 0.
+                    left_time = -np.inf
+                else:
+                    # A previous reading must have a finite, earlier timestamp.
+                    if not np.isfinite(previous_timestamp) or previous_timestamp >= current_time:
+                        raise ValueError("The previous MS timestamp must be finite and earlier than the current timestamp")
+
+                    # Move halfway forward from the previous reading toward this one.
+                    previous_gap: float = float(current_time - previous_timestamp)
+                    left_time = previous_timestamp + previous_gap / 2
+
+                # The upper bound is halfway between the current and next MS times.
+                # Example: current=15 s and next=25 s gives an upper bound of 20 s.
+                right_time: float
+                if next_time is None:
+                    # This is the last MS reading: impose no upper time limit.
+                    # The world timestamp search will include all remaining frames.
+                    right_time = np.inf
+                else:
+                    # A next reading must have a finite, later timestamp.
+                    if not np.isfinite(next_time) or next_time <= current_time:
+                        raise ValueError("The next MS timestamp must be finite and later than the current timestamp")
+
+                    # Move halfway forward from this reading toward the next one.
+                    next_gap: float = float(next_time - current_time)
+                    right_time = current_time + next_gap / 2
+
+                # Save this MS reading's averaging window in seconds, e.g. [10, 20].
+                # These are midpoint boundaries, not the sensor's exposure start/end.
+                ms_reading_bounds[reading_index] = (left_time, right_time)
+
+                # side="right" preserves (left, right] time windows: a frame
+                # exactly at a midpoint belongs to the earlier MS reading.
+                world_frame_index_bounds[reading_index, 0] = np.searchsorted(
+                    world_timestamps, left_time, side="right"
                 )
-                assert reading_buffer.shape[1] >= ms_util.MS_AS_CHANNELS, (
-                    f"MS readings require at least {ms_util.MS_AS_CHANNELS} AS channels; "
-                    f"got {reading_buffer.shape[1]}: {data_path}"
+                world_frame_index_bounds[reading_index, 1] = np.searchsorted(
+                    world_timestamps, right_time, side="right"
                 )
 
-                # Joint-spectrum lux and melanopic EDI are populated after fitting below.
-                # Missing camera coverage leaves these estimates NaN, like the spectrum.
-                illuminance_lux: np.ndarray = np.full(len(timestamps), np.nan)
-                melanopic_edi: np.ndarray = np.full(len(timestamps), np.nan)
+                # The next iteration reuses this value, even if it starts a new chunk.
+                previous_timestamp = float(current_time)
 
-                # For each reading in this buffer, find its first world frame and the index just
-                # after its last frame. world_frame_index_bounds is (N, 2), using global world row indices.
-                world_frame_index_bounds: np.ndarray = np.empty((len(timestamps), 2), dtype=np.int64)
-                ms_reading_bounds: np.ndarray = np.empty((len(timestamps), 2), dtype=float)
+            # Average each range of saved RGB rows. For world_frame_index_bounds [0, 10],
+            # average_frames[0:10] includes rows 0 through 9 (ten camera frames).
+            frame_counts: np.ndarray = world_frame_index_bounds[:, 1] - world_frame_index_bounds[:, 0]
+            has_world_frames: np.ndarray = frame_counts > 0
 
-                # Iterate over the reading num and current time for this reading
-                for reading_index, current_time in enumerate(timestamps):
+            # Preserve missing windows as NaN without averaging an empty slice.
+            rgb: np.ndarray = np.full((len(timestamps), 3), np.nan, dtype=float)
+            for reading_index in np.where(has_world_frames)[0]:
+                first, stop = world_frame_index_bounds[reading_index]
+                rgb[reading_index] = average_frames[first:stop].mean(axis=0)
 
-                    next_time: float | None = None
+            assert np.all(np.isfinite(rgb[has_world_frames])), "Nonfinite camera RGB averages in MS windows"
 
-                    # At the last reading, we have to read into the next chunk to get the timestamp
-                    if reading_index == len(timestamps) - 1:
-                        # Read only the immediately following chunk, if one exists.
-                        if chunk_number + 1 < len(ms_files):
-                            next_chunk_timestamps: np.ndarray = np.load(
-                                ms_files[chunk_number + 1][0]
-                            ).reshape(-1)
-
-                            # Make sure nothing weird has gone on with them
-                            if len(next_chunk_timestamps) > 0:
-                                if not np.all(np.isfinite(next_chunk_timestamps)) or np.any(np.diff(next_chunk_timestamps) <= 0):
-                                    raise ValueError(f"MS timestamps must be finite and increasing: {ms_files[chunk_number + 1][0]}")
-                                next_time = float(next_chunk_timestamps[0]) + ms_offset_s
-                            elif chunk_number + 1 != len(ms_files) - 1:
-                                raise ValueError("Only the final MS chunk can be empty")
-
-                            del next_chunk_timestamps
-
-                    # Otherwise, inside the chunk we just look at the next timestamp
-                    else:
-                        # Inside the chunk, the next timestamp is already in memory.
-                        next_time = float(timestamps[reading_index + 1])
-
-                    # Define the camera averaging window associated with this MS reading.
-                    # The camera samples more frequently than the MS sensor, so several
-                    # world frames contribute to the RGB average paired with one MS row.
-                    # We assign frames using the halfway points between neighboring MS
-                    # timestamps: these separate frames nearest to this reading from
-                    # frames nearest to the previous or next reading.
-                    #
-                    # Example: for MS timestamps [5, 15, 25] seconds, the reading at
-                    # 15 seconds gets a window from 10 to 20 seconds. Our searches below
-                    # use (10, 20]: exclude a world frame at 10, include one at 20.
-                    # This assigns a frame exactly at a shared midpoint to the earlier
-                    # MS reading, avoiding double-counting it in adjacent windows.
-                    #
-                    # Each reading gets its own window; there is no fixed window width.
-                    # For irregular MS times [5, 15, 35], the reading at 15 instead
-                    # uses (10, 25]. Neighbors can come from adjacent chunk files;
-                    # splitting a recording into files must not change these windows.
-                    #
-                    # At the recording edges, there may be no previous or next reading.
-                    # We use -inf or +inf for that missing boundary so the search includes
-                    # the available world frames at that edge; it creates no extra frames.
-                    # This is a nearest-timestamp averaging convention, not a measurement
-                    # of the MS sensor's actual integration/exposure interval.
-                    #
-                    # First calculate these time bounds in seconds, save them in
-                    # ms_reading_bounds, then search the sorted world timestamps to get
-                    # world_frame_index_bounds. Those indices select the saved RGB rows
-                    # that will be averaged before fitting this reading's spectrum.
-
-                    # The lower bound is halfway between the previous and current MS times.
-                    # Example: previous=5 s and current=15 s gives a lower bound of 10 s.
-                    left_time: float
-                    if previous_timestamp is None:
-                        # This is the first MS reading: impose no lower time limit.
-                        # The world timestamp search will therefore start at frame index 0.
-                        left_time = -np.inf
-                    else:
-                        # A previous reading must have a finite, earlier timestamp.
-                        if not np.isfinite(previous_timestamp) or previous_timestamp >= current_time:
-                            raise ValueError("The previous MS timestamp must be finite and earlier than the current timestamp")
-
-                        # Move halfway forward from the previous reading toward this one.
-                        previous_gap: float = float(current_time - previous_timestamp)
-                        left_time = previous_timestamp + previous_gap / 2
-
-                    # The upper bound is halfway between the current and next MS times.
-                    # Example: current=15 s and next=25 s gives an upper bound of 20 s.
-                    right_time: float
-                    if next_time is None:
-                        # This is the last MS reading: impose no upper time limit.
-                        # The world timestamp search will include all remaining frames.
-                        right_time = np.inf
-                    else:
-                        # A next reading must have a finite, later timestamp.
-                        if not np.isfinite(next_time) or next_time <= current_time:
-                            raise ValueError("The next MS timestamp must be finite and later than the current timestamp")
-
-                        # Move halfway forward from this reading toward the next one.
-                        next_gap: float = float(next_time - current_time)
-                        right_time = current_time + next_gap / 2
-
-                    # Save this MS reading's averaging window in seconds, e.g. [10, 20].
-                    # These are midpoint boundaries, not the sensor's exposure start/end.
-                    ms_reading_bounds[reading_index] = (left_time, right_time)
-
-                    # side="right" preserves (left, right] time windows: a frame
-                    # exactly at a midpoint belongs to the earlier MS reading.
-                    world_frame_index_bounds[reading_index, 0] = np.searchsorted(
-                        world_timestamps, left_time, side="right"
-                    )
-                    world_frame_index_bounds[reading_index, 1] = np.searchsorted(
-                        world_timestamps, right_time, side="right"
-                    )
-
-                    # The next iteration reuses this value, even if it starts a new chunk.
-                    previous_timestamp = float(current_time)
-
-                # Average each range of saved RGB rows. For world_frame_index_bounds [0, 10],
-                # average_frames[0:10] includes rows 0 through 9 (ten camera frames).
-                frame_counts: np.ndarray = world_frame_index_bounds[:, 1] - world_frame_index_bounds[:, 0]
-                has_world_frames: np.ndarray = frame_counts > 0
-
-                # Preserve missing windows as NaN without averaging an empty slice.
-                rgb: np.ndarray = np.full((len(timestamps), 3), np.nan, dtype=float)
-                for reading_index in np.where(has_world_frames)[0]:
-                    first, stop = world_frame_index_bounds[reading_index]
-                    rgb[reading_index] = average_frames[first:stop].mean(axis=0)
-
-                assert np.all(np.isfinite(rgb[has_world_frames])), "Nonfinite camera RGB averages in MS windows"
-
-                # Fit only covered readings, retaining every original output row.
-                # Initialize explicitly so even an entirely uncovered chunk can be saved.
-                sampling: np.ndarray = ms_util.MS_SPECTRAL_SAMPLING.copy()
-                radiance: np.ndarray = np.full(
-                    (len(timestamps), ms_util.MS_SPECTRAL_WAVELENGTHS.size), np.nan,
+            # Fit only covered readings, retaining every original output row.
+            # Initialize explicitly so even an entirely uncovered chunk can be saved.
+            sampling: np.ndarray = ms_util.MS_SPECTRAL_SAMPLING.copy()
+            radiance: np.ndarray = np.full(
+                (len(timestamps), ms_util.MS_SPECTRAL_WAVELENGTHS.size), np.nan,
+            )
+            fit_value: np.ndarray = np.full(len(timestamps), np.nan)
+            fit_errors: np.ndarray = np.full(
+                (len(timestamps), ms_util.MS_JOINT_CHANNEL_COUNT + 3), np.nan,
+            )
+            if np.any(has_world_frames):
+                (
+                    fitted_radiance, sampling, fitted_lux, fitted_melanopic_edi,
+                    fitted_value, fitted_errors,
+                ) = ms_util.estimate_joint_radiance_spectrum(
+                    reading_buffer[has_world_frames], rgb[has_world_frames],
+                    base_alpha=base_alpha, reference_intensity=reference_intensity, beta=beta,
+                    solver_tolerance=solver_tolerance, solver_max_iterations=solver_max_iterations,
+                    wavelength_range_nm=wavelength_range_nm,
                 )
-                fit_value: np.ndarray = np.full(len(timestamps), np.nan)
-                fit_errors: np.ndarray = np.full(
-                    (len(timestamps), ms_util.MS_JOINT_CHANNEL_COUNT + 3), np.nan,
-                )
-                if np.any(has_world_frames):
-                    (
-                        fitted_radiance, sampling, fitted_lux, fitted_melanopic_edi,
-                        fitted_value, fitted_errors,
-                    ) = ms_util.estimate_joint_radiance_spectrum(
-                        reading_buffer[has_world_frames], rgb[has_world_frames],
-                        base_alpha=base_alpha, reference_intensity=reference_intensity, beta=beta,
-                        solver_tolerance=solver_tolerance, solver_max_iterations=solver_max_iterations,
-                        wavelength_range_nm=wavelength_range_nm,
-                    )
-                    radiance[has_world_frames] = fitted_radiance
-                    illuminance_lux[has_world_frames] = fitted_lux
-                    melanopic_edi[has_world_frames] = fitted_melanopic_edi
-                    fit_value[has_world_frames] = fitted_value
-                    fit_errors[has_world_frames] = fitted_errors
+                radiance[has_world_frames] = fitted_radiance
+                illuminance_lux[has_world_frames] = fitted_lux
+                melanopic_edi[has_world_frames] = fitted_melanopic_edi
+                fit_value[has_world_frames] = fitted_value
+                fit_errors[has_world_frames] = fitted_errors
 
-                # Keep fixed run settings separate from arrays that grow with each chunk.
-                # These settings describe the actual fit above; calibration coefficients
-                # come directly from ms_util, rather than being copied by hand here.
-                processing_settings: dict[str, object] = {
-                    "worldFrameIndexBoundsConvention": "zero-based world row indices, start inclusive, stop exclusive",
-                    "estimator": "estimateJointRadianceSpectrum",
-                    "illuminanceMethod": "joint spectrum projected through photoreceptor sensitivities",
-                    "photoreceptorCalibration": "sensorToPhotoreceptorMatrix.mat",
-                    "windowConvention": "left-open, right-closed; outer time bounds extend to recording edges",
-                    "windowTimeUnits": "seconds",
-                    "worldTimestampScale": WORLD_NANOSECONDS_TO_SECONDS,
-                    "radianceUnits": "W/m^2/sr/nm",
-                    "baseAlpha": base_alpha,
-                    "referenceIntensity": reference_intensity,
-                    "beta": beta,
-                    "solverTolerance": solver_tolerance,
-                    "solverMaxIterations": solver_max_iterations,
-                    "wavelengthRangeNm": wavelength_range_nm,
-                    "minispectRadianceWeights": ms_util.MS_RADIANCE_WEIGHTS[:ms_util.MS_JOINT_CHANNEL_COUNT],
-                }
+            # Keep fixed run settings separate from arrays that grow with each chunk.
+            # These settings describe the actual fit above; calibration coefficients
+            # come directly from ms_util, rather than being copied by hand here.
+            processing_settings: dict[str, object] = {
+                "worldFrameIndexBoundsConvention": "zero-based world row indices, start inclusive, stop exclusive",
+                "estimator": "estimateJointRadianceSpectrum",
+                "illuminanceMethod": "joint spectrum projected through photoreceptor sensitivities",
+                "photoreceptorCalibration": "sensorToPhotoreceptorMatrix.mat",
+                "windowConvention": "left-open, right-closed; outer time bounds extend to recording edges",
+                "windowTimeUnits": "seconds",
+                "worldTimestampScale": WORLD_NANOSECONDS_TO_SECONDS,
+                "radianceUnits": "W/m^2/sr/nm",
+                "baseAlpha": base_alpha,
+                "referenceIntensity": reference_intensity,
+                "beta": beta,
+                "solverTolerance": solver_tolerance,
+                "solverMaxIterations": solver_max_iterations,
+                "wavelengthRangeNm": wavelength_range_nm,
+                "minispectRadianceWeights": ms_util.MS_RADIANCE_WEIGHTS[:ms_util.MS_JOINT_CHANNEL_COUNT],
+            }
 
-                # Append each per-reading array along its first axis, preserving float precision.
-                chunk_arrays_by_path: dict[str, np.ndarray] = {
-                    "timestamps": timestamps,
-                    "data/counts": reading_buffer,
-                    "data/illuminance/lux": illuminance_lux,
-                    "data/illuminance/melanopicEdi": melanopic_edi,
-                    "data/spectrum/radiance": radiance,
-                    "data/fit/fVal": fit_value,
-                    "data/fit/fitErrors": fit_errors,
-                    "metadata/worldFrameIndexBounds": world_frame_index_bounds,
-                    "metadata/meanCameraRgb": rgb,
-                    "metadata/worldFrameCounts": frame_counts,
-                    "metadata/msReadingBounds": ms_reading_bounds,
-                }
+            # Append each per-reading array along its first axis, preserving float precision.
+            ms_start: int = first_reading + readings_written
+            ms_stop: int = ms_start + len(timestamps)
+            chunk_arrays_by_path: dict[str, np.ndarray] = {
+                "GKA/MSProcessed/commonTUncorrected": ms["commonTUncorrected"][ms_start:ms_stop],
+                "GKA/MSProcessed/commonTCorrected": ms["commonTCorrected"][ms_start:ms_stop],
+                "GKA/MSProcessed/timestamps": timestamps,
+                "GKA/MSProcessed/counts": reading_buffer,
+                "GKA/MSProcessed/illuminance/lux": illuminance_lux,
+                "GKA/MSProcessed/illuminance/melanopicEdi": melanopic_edi,
+                "GKA/MSProcessed/spectrum/radiance": radiance,
+                "GKA/MSProcessed/fit/fVal": fit_value,
+                "GKA/MSProcessed/fit/fitErrors": fit_errors,
+                "metadata/GKA/MSProcessed/worldFrameIndexBounds": world_frame_index_bounds,
+                "metadata/GKA/MSProcessed/meanCameraRgb": rgb,
+                "metadata/GKA/MSProcessed/worldFrameCounts": frame_counts,
+                "metadata/GKA/MSProcessed/msReadingBounds": ms_reading_bounds,
+            }
 
-                # Reserve the same output rows in every dataset. If 100 readings were
-                # already saved and this chunk has 20, write rows [100:120].
-                end_reading: int = readings_written + len(timestamps)
+            # Reserve the same output rows in every dataset. If 100 readings were
+            # already saved and this chunk has 20, write rows [100:120].
+            end_reading: int = readings_written + len(timestamps)
 
-                for dataset_path, chunk_values in chunk_arrays_by_path.items():
+            for dataset_path, chunk_values in chunk_arrays_by_path.items():
 
-                    # The first chunk creates an empty dataset with this array's trailing
-                    # dimensions. None allows only the first (reading) axis to grow.
-                    if dataset_path not in output:
-                        output.create_dataset(
-                            dataset_path, shape=(0, *chunk_values.shape[1:]),
-                            maxshape=(None, *chunk_values.shape[1:]), dtype=chunk_values.dtype,
-                            chunks=True, compression="gzip", compression_opts=compression_level, shuffle=True,
-                        )
+                if len(chunk_values) != len(timestamps):
+                    raise ValueError(f"Expected {len(timestamps)} rows in {dataset_path} for {data_path}")
 
-                    # Extend the existing dataset and write this chunk into its new rows.
-                    dataset: h5py.Dataset = output[dataset_path]
-                    dataset.resize(end_reading, axis=0)
-                    dataset[readings_written:end_reading] = chunk_values
-
-                # The wavelength support and fixed estimator settings do not vary by chunk.
-                # The first chunk writes S and fixed settings once. Later chunks only
-                # check that their wavelength support still matches the saved spectra.
-                if readings_written == 0:
-                    spectrum_group.create_dataset(
-                        "S", data=sampling, chunks=True,
-                        compression="gzip", compression_opts=compression_level, shuffle=True,
+                # The first chunk creates an empty dataset with this array's trailing
+                # dimensions. None allows only the first (reading) axis to grow.
+                if dataset_path not in processed_file:
+                    processed_file.create_dataset(
+                        dataset_path, shape=(0, *chunk_values.shape[1:]),
+                        maxshape=(None, *chunk_values.shape[1:]), dtype=chunk_values.dtype,
+                        chunks=True, compression="gzip", compression_opts=compression_level, shuffle=True,
                     )
 
-                    # Strings need UTF-8 storage; numeric settings retain their dtype.
-                    for setting_name, setting_value in processing_settings.items():
-                        if isinstance(setting_value, str):
-                            metadata_group.create_dataset(
-                                setting_name, data=setting_value, dtype=h5py.string_dtype("utf-8")
-                            )
-                        else:
-                            setting_array: np.ndarray = np.asarray(setting_value)
+                # Extend the existing dataset and write this chunk into its new rows.
+                dataset: h5py.Dataset = processed_file[dataset_path]
+                dataset.resize(end_reading, axis=0)
+                dataset[readings_written:end_reading] = chunk_values
 
-                            # HDF5 scalar datasets do not support chunk compression.
-                            dataset_options: dict[str, object] = {}
-                            if setting_array.ndim > 0:
-                                dataset_options = dict(
-                                    chunks=True, compression="gzip",
-                                    compression_opts=compression_level, shuffle=True,
-                                )
-                            metadata_group.create_dataset(setting_name, data=setting_array, **dataset_options)
-
-                elif not np.array_equal(spectrum_group["S"][:], sampling):
-                    raise ValueError("MS wavelength support changed between chunks")
-
-                # Advance the cursor only after all arrays in this chunk are written.
-                readings_written = end_reading
-
-                # Push HDF5 buffers to the file while keeping it open for the next chunk.
-                output.flush()
-
+            # The wavelength support and fixed estimator settings do not vary by chunk.
+            # The first chunk writes S and fixed settings once. Later chunks only
+            # check that their wavelength support still matches the saved spectra.
             if readings_written == 0:
-                raise ValueError("No nonempty MS chunks selected")
+                spectrum_group.create_dataset(
+                    "S", data=sampling, chunks=True,
+                    compression="gzip", compression_opts=compression_level, shuffle=True,
+                )
 
-            # Check that each expected group exists in the output file.
-            for group_name in ("data", "data/spectrum", "data/fit", "data/illuminance", "metadata"):
-                assert isinstance(output.get(group_name), h5py.Group), f"Expected an HDF5 group at /{group_name}."
+                # Strings need UTF-8 storage; numeric settings retain their dtype.
+                for setting_name, setting_value in processing_settings.items():
+                    if isinstance(setting_value, str):
+                        metadata_group.create_dataset(
+                            setting_name, data=setting_value, dtype=h5py.string_dtype("utf-8")
+                        )
+                    else:
+                        setting_array: np.ndarray = np.asarray(setting_value)
 
-            # Check the saved timestamps against the number of readings we wrote.
-            saved_timestamps = output.get("timestamps")
-            assert isinstance(saved_timestamps, h5py.Dataset), "Expected an HDF5 dataset at /timestamps."
-            assert saved_timestamps.shape == (readings_written,), f"Expected {readings_written} MS timestamps."
-            total_readings: int = len(saved_timestamps)
+                        # HDF5 scalar datasets do not support chunk compression.
+                        dataset_options: dict[str, object] = {}
+                        if setting_array.ndim > 0:
+                            dataset_options = dict(
+                                chunks=True, compression="gzip",
+                                compression_opts=compression_level, shuffle=True,
+                            )
+                        metadata_group.create_dataset(setting_name, data=setting_array, **dataset_options)
 
-            # Every per-reading dataset must have one row per saved timestamp.
-            for path in chunk_arrays_by_path:
-                dataset = output.get(path)
-                assert isinstance(dataset, h5py.Dataset), f"Expected an HDF5 dataset at /{path}."
-                assert dataset.ndim > 0 and len(dataset) == total_readings, f"Expected {total_readings} rows in /{path}."
+            elif not np.array_equal(spectrum_group["S"][:], sampling):
+                raise ValueError("MS wavelength support changed between chunks")
 
-            # The wavelength sampling and fixed fit settings are written once for the recording.
-            assert isinstance(spectrum_group.get("S"), h5py.Dataset), "Expected an HDF5 dataset at /data/spectrum/S."
-            for name in processing_settings:
-                assert isinstance(metadata_group.get(name), h5py.Dataset), f"Expected an HDF5 dataset at /metadata/{name}."
+            # Advance the cursor only after all arrays in this chunk are written.
+            readings_written = end_reading
 
-            # Mark success only after every selected chunk has been saved.
-            output.attrs["completed"] = True
+            # Push HDF5 buffers to the file while keeping it open for the next chunk.
+            processed_file.flush()
+
+        if readings_written == 0:
+            raise ValueError("No nonempty MS chunks selected")
+
+        # Check that each expected group exists in the output file.
+        for group_name in ("GKA/MSProcessed", "metadata/GKA/MSProcessed",
+                           "GKA/MSProcessed/spectrum", "GKA/MSProcessed/fit", "GKA/MSProcessed/illuminance"):
+            assert isinstance(processed_file.get(group_name), h5py.Group), f"Expected an HDF5 group at /{group_name}."
+
+        # Check the saved timestamps against the number of readings we wrote.
+        saved_timestamps = data_group.get("timestamps")
+        assert isinstance(saved_timestamps, h5py.Dataset), "Expected an HDF5 dataset at /GKA/MSProcessed/timestamps."
+        assert saved_timestamps.shape == (readings_written,), f"Expected {readings_written} MS timestamps."
+        total_readings: int = len(saved_timestamps)
+
+        # Every per-reading dataset must have one row per saved timestamp.
+        for path in chunk_arrays_by_path:
+            dataset = processed_file.get(path)
+            assert isinstance(dataset, h5py.Dataset), f"Expected an HDF5 dataset at /{path}."
+            assert dataset.ndim > 0 and len(dataset) == total_readings, f"Expected {total_readings} rows in /{path}."
+
+        # The wavelength sampling and fixed fit settings are written once for the recording.
+        assert isinstance(spectrum_group.get("S"), h5py.Dataset), "Expected an HDF5 dataset at /GKA/MSProcessed/spectrum/S."
+        for name in processing_settings:
+            assert isinstance(metadata_group.get(name), h5py.Dataset), f"Expected an HDF5 dataset at /metadata/GKA/MSProcessed/{name}."
 
     return
 
 
 
+def _is_hdf5_complete(hdf5_path: str | Path) -> bool:
+    """Return False if the file is missing or its root completed flag is unset."""
+    if not os.path.isfile(hdf5_path):
+        return False
+
+    with h5py.File(hdf5_path, "r") as hdf5_file:
+        return bool(hdf5_file.attrs.get("completed", False))
+
+
+def _align_gaze_to_raw_world_frames(
+    recording_path: str | Path,
+    intermediate: h5py.File,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find the closest cleaned gaze sample for each recorded world frame.
+
+    Args:
+        recording_path: Raw GKA recording directory containing the world chunks and config.pkl.
+        intermediate: Open intermediate.hdf5 file for the same recording.
+
+    Returns:
+        An (N, 2) array of gaze x and y in world camera pixels and an (N,) array
+        of ocular torsion in degrees. Both follow the order of the N frames
+        stored in the raw chunks and retain any NaNs in the selected samples.
+
+    Raises:
+        ValueError: The recorded timestamps do not match the intermediate video,
+            the corrected timestamps are invalid, or the number of cleaned gaze
+            samples differs from the number of gaze timestamps.
+
+    Notes:
+        Frames outside the gaze recording use the first or last gaze sample.
+        If a frame falls halfway between two samples, use the earlier one.
+    """
+
+    # First, let's get the timestamps for the frames we actually recorded.
+    # The intermediate video includes blank frames to fill gaps between recorded frames.
+    world: h5py.Group = intermediate["GKA/worldVideo"]
+    real_frames: np.ndarray = world_util.generate_real_dummy_frame_distribution(str(recording_path))
+    world_time_s: np.ndarray = world["timestampS"][:]
+    recorded_time_s: np.ndarray = world_util.world_timestamps_from_chunks(
+        str(recording_path), fill_missing_frames=False
+    )
+
+    # Check that the real frames still match the raw camera timestamps.
+    if (
+        not len(recorded_time_s)
+        or len(real_frames) != len(world_time_s)
+        or not np.array_equal(world_time_s[real_frames], recorded_time_s)
+    ):
+        raise ValueError(f"Recorded world timestamps do not match {intermediate.filename}")
+
+    # Now we can use the corrected timestamps to compare world frames and gaze
+    # samples on the same clock. Both are in seconds relative to the Neon scene camera.
+    frame_time_s: np.ndarray = world["commonTCorrected"][:][real_frames]
+    cleaned: h5py.Group = intermediate["Neon/eyeData/cleaned"]
+    gaze_time_s: np.ndarray = cleaned["commonTCorrected"][:]
+    gaze: np.ndarray = cleaned["data"][:]
+
+    if not np.all(np.isfinite(frame_time_s)) or np.any(np.diff(frame_time_s) <= 0):
+        raise ValueError(f"Invalid corrected world timestamps in {intermediate.filename}")
+
+    if (
+        not len(gaze)
+        or len(gaze_time_s) != len(gaze)
+        or not np.all(np.isfinite(gaze_time_s))
+        or np.any(np.diff(gaze_time_s) <= 0)
+    ):
+        raise ValueError(f"Invalid cleaned gaze timestamps in {intermediate.filename}")
+
+    # Find the gaze samples on either side of each frame. If the frame falls
+    # outside the gaze recording, both indices point to the nearest endpoint.
+    right: np.ndarray = np.searchsorted(gaze_time_s, frame_time_s)
+    left: np.ndarray = np.maximum(right - 1, 0)
+    right = np.minimum(right, len(gaze_time_s) - 1)
+
+    # Use the closer of the two samples for both gaze and torsion.
+    nearest_indices: np.ndarray = np.where(
+        frame_time_s - gaze_time_s[left] <= gaze_time_s[right] - frame_time_s,
+        left,
+        right,
+    )
+
+    gaze_xy_px: np.ndarray = np.column_stack((gaze["gazeXPx"], gaze["gazeYPx"]))
+    return gaze_xy_px[nearest_indices], gaze["torsionDeg"][nearest_indices]
+
+
 def process_raw_recording(
     path_to_raw: str | Path,
-    output_path: str | Path,
+    intermediate_filepath: str | Path,
+    processed_filepath: str | Path,
     age: int,
-    gaze_xy_px: np.ndarray,
     overwrite_existing: bool = False,
     verbose: bool = False,
     chunk_ranges: dict[Literal["W", "M"], tuple[int | None]] = {sensor_name: (0, None) for sensor_name in "WM"},
     n_workers: int = world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int = world_util.WORLD_DEMOSAIC_WORKERS,
-    torsion_deg: np.ndarray | None = None,
+    median_gaze: bool = False,
 ) -> None:
     """Process world-camera data first, then joint minispectrometer spectra.
 
@@ -1065,10 +1145,9 @@ def process_raw_recording(
         path_to_raw: String or Path. Existing nonempty directory of raw world/MS chunks and config.pkl.
             The configuration must be a dictionary with world FPS at
             ["sensors"]["W"]["sensor_mode"]["fps"]; it is passed to both processors.
-        output_path: String or Path. Parent output directory. World data go to W/transformed.hdf5;
-            MS results go to M/transformed.hdf5.
-        overwrite_existing: Replace both recording HDF5 files when True. Otherwise skip
-            completed files independently and rebuild incomplete files.
+        intermediate_filepath: Completed intermediate.hdf5 to copy before processing the raw chunks.
+        processed_filepath: Full path to the processed HDF5 file.
+        overwrite_existing: Rebuild the recording even if the processed file is complete.
         verbose: Display chunk progress bars.
         chunk_ranges: W and M keys mapped to zero-based (start, stop) chunk ranges,
             stop exclusive. None means beginning/end. W must cover all chunks.
@@ -1077,14 +1156,10 @@ def process_raw_recording(
             WORLD_DEMOSAIC_WORKERS (16). Set both counts to 1 for serial execution.
 
         age: Required participant age forwarded to world reconstruction.
-        gaze_xy_px: One row of one-based camera pixel X/Y coordinates per world frame
-            in the full recording, in chunk and frame order.
-        torsion_deg: One ocular torsion angle in degrees per world frame, in
-            the same order as gaze. None uses zero torsion throughout.
+        median_gaze: Use the median aligned X and Y gaze coordinates for every world frame.
 
     Returns:
-        None. Writes native HDF5 world and MS output files, including world
-        FPS in W/transformed.hdf5 at /metadata/fps.
+        None. Writes world and MS data under GKA and their settings under metadata/GKA in the processed file.
         Pupil files may be discovered but are not processed by this function.
 
     Raises:
@@ -1102,6 +1177,10 @@ def process_raw_recording(
         per-frame RGB averages when available. Script callers using worker
         processes need an if __name__ == "__main__" guard.
     """
+
+    processed_filepath = Path(processed_filepath)
+    if not overwrite_existing and _is_hdf5_complete(processed_filepath):
+        return
 
     # Ensure the raw recording is an existing, non-empty directory.
     assert (
@@ -1121,31 +1200,78 @@ def process_raw_recording(
     files_by_sensor: dict[str, list[tuple[str, str]]] = group_sensors_files(
         path_to_raw
     )
-
     assert files_by_sensor["W"], f"No world-camera chunks found in: {path_to_raw}"
     assert files_by_sensor["M"], f"No minispectrometer chunks found in: {path_to_raw}"
 
-    # Define the processed sensor files for this recording.
-    world_filepath: Path = Path(output_path) / "W" / "transformed.hdf5"
-    ms_filepath: Path = Path(output_path) / "M" / "transformed.hdf5"
+    # Ensure that the intermediate file exists and 
+    # we didn't pass in the same hdf5 file for the intermediate filepath 
+    # and the output filepath
+    if not _is_hdf5_complete(intermediate_filepath):
+        raise ValueError(f"Missing or incomplete intermediate file: {intermediate_filepath}")
+    
+    if processed_filepath.exists() and processed_filepath.samefile(intermediate_filepath):
+        raise ValueError("The intermediate and processed files must be different.")
 
-    # Complete and close the world file before MS opens it to read the RGB averages.
+    # Cleaned X and Y gaze coordinates in pixels for each recorded world frame.
+    gaze_xy_px: np.ndarray | None = None
+
+    # Ocular torsion in degrees from the same eye sample used for each frame's gaze.
+    torsion_deg: np.ndarray | None = None
+
+    # The intermediate file is complete, but this recording still needs world and MS processing.
+    processed_filepath.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(processed_filepath, "a") as output:
+        output.attrs["completed"] = False
+
+        with h5py.File(intermediate_filepath, "r") as intermediate:
+            # Match cleaned gaze and torsion to the recorded frames before copying the videos.
+            gaze_xy_px, torsion_deg = _align_gaze_to_raw_world_frames(path_to_raw, intermediate)
+
+            # For the median gaze video, use the same gaze position for every frame.
+            if median_gaze:
+                gaze_xy_px[:] = np.nanmedian(gaze_xy_px, axis=0)
+
+            # On a retry, replace only the entries supplied by the intermediate file.
+            # The world and MS helpers rebuild their own groups below.
+            for name in intermediate:
+                if name in output:
+                    del output[name]
+
+            # The alignment metadata and the sensor groups share timestamp datasets.
+            # Copy them together so HDF5 preserves those links across groups.
+            # The unnamed group lets us copy the entire root without adding a level to the output.
+            temporary_group: h5py.Group = output.create_group(None)
+            intermediate.copy("/", temporary_group, name="recording")
+
+            # Link each copied entry at its original path without copying the video data again.
+            for name in intermediate:
+                output[name] = temporary_group["recording"][name]
+
+            # Only mark the processed file complete once both helpers have finished.
+            for name, value in intermediate.attrs.items():
+                if name != "completed":
+                    output.attrs[name] = value
+
+    # Process the world data first
     _process_raw_world_helper(
-        recording_metadata,
-        files=files_by_sensor["W"], world_filepath=world_filepath,
-        age=age, gaze_xy_px=gaze_xy_px, torsion_deg=torsion_deg, chunk_range=chunk_ranges["W"],
+        processed_filepath, recording_metadata,
+        files=files_by_sensor["W"],
+        age=age, gaze_xy_px=gaze_xy_px, torsion_deg=torsion_deg,
+        chunk_range=chunk_ranges["W"],
         overwrite_existing=overwrite_existing, verbose=verbose,
         n_workers=n_workers, demosaic_n_workers=demosaic_n_workers,
     )
 
-    # This still runs when world processing skips an already completed file.
     _process_raw_ms_helper(
-        recording_metadata,
+        processed_filepath, recording_metadata,
         ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
-        world_filepath=world_filepath, ms_filepath=ms_filepath,
         chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
         verbose=verbose,
     )
+
+    # Mark this processed file as completely finished
+    with h5py.File(processed_filepath, "r+") as output:
+        output.attrs["completed"] = True
 
 
 def _plot_raw_world_helper(

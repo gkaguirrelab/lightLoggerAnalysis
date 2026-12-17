@@ -93,8 +93,7 @@ def process_subjects(
     """Run the notebook's processing stages through world/MS transformation.
 
     For each selected activity, copy raw Neon files into FLIC_data, generate
-    world videos, map gaze, write intermediate.hdf5, clean eye data and
-    transform world/MS data.
+    world videos, map gaze, clean eye data and write intermediate.hdf5.
     Integrity checks and the later virtual-foveation/SPD stages are excluded.
     A stage failure prints its traceback, warns, and skips the rest of that activity.
 
@@ -109,11 +108,10 @@ def process_subjects(
             generate_intermediate_hdf5, and populate_FLIC_data.
             Missing keys and False values preserve existing outputs for that
             stage. None defaults to False for every stage. If an intermediate
-            file is missing or incomplete, run all four stages through HDF5 generation for
-            the activity. Otherwise run only the requested stages among those
-            four. After cleanup, enable all four to rebuild the intermediate files.
+            file is missing or incomplete, run all stages through HDF5 generation.
+            Generating an intermediate file also runs eye cleaning if needed.
+            After cleanup, regenerate the staged inputs before rebuilding.
         verbose: Show subject and activity progress bars, stage messages, and eye-cleaning plots.
-            The pipeline saves the comparison PDF for collection even in quiet runs.
         raw_dir: Directory containing the already acquired raw recordings.
         processing_dir: Shared output root for videos, mapping, and transformation.
         data_dir: Destination for intermediate files and temporary sensor inputs.
@@ -180,7 +178,7 @@ def process_subjects(
             # Check to see if the intermediate hdf5 files have been generated
             data_activity_dir: pathlib.Path = pathlib.Path(data_dir) / label
             intermediate_files_missing: bool = any(
-                not _is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
+                not sensors_utility._is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
                 for number in gka_recording_numbers
             )
 
@@ -261,6 +259,29 @@ def process_subjects(
                     continue
             
 
+            if intermediate_files_missing or overwrite_existing.get("clean_eye_data", False) or overwrite_existing.get("generate_intermediate_hdf5", False):
+                # Clean the eye measurements and mapped gaze for each recording.
+                if verbose:
+                    tqdm.write(f"{label} | Cleaning eye data")
+
+                try:
+                    clean_eye_data(
+                        src_dir=raw_dir,
+                        dst_dir=data_dir,
+                        subjects_and_activities_to_process=subject_and_activity,
+                        overwrite_existing=overwrite_existing.get("clean_eye_data", False),
+                        verbose=verbose,
+                        save_comparison_plot=False,
+                    )
+                except Exception as error:
+                    traceback.print_exc()
+                    warnings.warn(
+                        f"{label} | clean_eye_data failed: {error}. Skipping the remaining stages for this activity.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+
             # If we are missing intermediate hdf5 files or we want to overwrite existing files 
             # here, we need to redo this stage
             if intermediate_files_missing or overwrite_existing.get("generate_intermediate_hdf5", False):
@@ -284,29 +305,6 @@ def process_subjects(
                     )
                     continue
 
-            """
-            # Clean the eye measurements and mapped gaze for each recording.
-            if verbose:
-                tqdm.write(f"{label} | Cleaning eye data")
-
-            try:
-                clean_eye_data(
-                    src_dir=raw_dir,
-                    dst_dir=processing_dir,
-                    subjects_and_activities_to_process=subject_and_activity,
-                    overwrite_existing=overwrite_existing.get("clean_eye_data", False),
-                    verbose=verbose,
-                    save_comparison_plot=True,
-                )
-            except Exception as error:
-                traceback.print_exc()
-                warnings.warn(
-                    f"{label} | clean_eye_data failed: {error}. Skipping the remaining stages for this activity.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                continue
-
             # Then, run the world transformation pipeline on the world data
             if verbose:
                 tqdm.write(f"{label} | Transforming world and MS data")
@@ -314,6 +312,7 @@ def process_subjects(
             try:
                 run_transformation_pipeline(
                     src_dir=raw_dir,
+                    data_dir=data_dir,
                     dst_dir=processing_dir,
                     subjects_and_activities_to_process=subject_and_activity,
                     overwrite_existing=overwrite_existing.get("run_transformation_pipeline", False),
@@ -329,7 +328,6 @@ def process_subjects(
                     stacklevel=2,
                 )
                 continue
-            """
 
     return
 
@@ -1183,15 +1181,6 @@ def align_recording_sensors(
                 )
 
 
-def _is_hdf5_complete(hdf5_path: str | pathlib.Path) -> bool:
-    """Return False if the file is missing or its root completed flag is unset."""
-    if not os.path.isfile(hdf5_path):
-        return False
-
-    with h5py.File(hdf5_path, "r") as hdf5_file:
-        return bool(hdf5_file.attrs.get("completed", False))
-
-
 def populate_FLIC_data(raw_dir_path: str,
                        data_dir_path: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                        subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
@@ -1766,9 +1755,11 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
         │   ├── eyeVideo/    {frames, commonTUncorrected, commonTCorrected}
         │   ├── IMU/         {data, commonTUncorrected, commonTCorrected}
         │   └── eyeData/
-        │       ├── 3dEyeStates/  {data, commonTUncorrected, commonTCorrected}
-        │       ├── gaze/         {data, commonTUncorrected, commonTCorrected}
-        │       └── blinks/       {data, commonTUncorrected, commonTCorrected}
+        │       ├── raw/
+        │       │   ├── 3dEyeStates/  {data, commonTUncorrected, commonTCorrected}
+        │       │   ├── gaze/         {data, commonTUncorrected, commonTCorrected}
+        │       │   └── blinks/       {data, commonTUncorrected, commonTCorrected}
+        │       └── cleaned/          {data, commonTUncorrected, commonTCorrected}
         ├── egocentricMapper/
         │   ├── alternativeCameraTimestamps
         │   ├── alternativeCameraGaze
@@ -1788,8 +1779,10 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
             │   ├── temporalAlignment/, temporalAlignmentEstimates/
             │   ├── schemaVersion, metricDescription
             │   └── startedAtUtc, elapsedSeconds, status
-            ├── GKA/               (empty)
-            └── Neon/              (empty)
+            ├── GKA/
+            │   ├── config/
+            │   └── worldVideo/  {timestampS, agcSettings/}
+            └── Neon/eyeCleaning/
 
     Notes:
         Write directly to intermediate.hdf5 with completed=False. Set the
@@ -1822,9 +1815,8 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
         order. Their shape is (N,) except for blinks, where (N, 2) stores start
         and end times. commonTUncorrected includes the initial clock mapping
         and the MS calibration offset. commonTCorrected applies the roll fit
-        to GKA world, MS and IMU times. Scene and eye video times retain their
-        initial values. The three eyeData groups currently leave their
-        commonTCorrected datasets at the NaN fill value.
+        to GKA world, MS and IMU times. Scene video, eye video and raw and
+        cleaned eye data retain their initial times on the Neon scene clock.
 
         Under timestampAlignment, worldTimeS, sceneTimeS and imuTimeS link
         to the corresponding corrected datasets. The root attribute completed
@@ -1898,7 +1890,7 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                 hdf5_output_path: pathlib.Path = recording_path / "intermediate.hdf5"
 
                 # Only skip completed recordings when we are not overwriting existing files
-                if not overwrite_existing and _is_hdf5_complete(hdf5_output_path):
+                if not overwrite_existing and sensors_utility._is_hdf5_complete(hdf5_output_path):
                     continue
 
                 # Both GKA sensors store timestamps in the same raw recording directory.
@@ -1915,9 +1907,23 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                 with mapper_metadata_path.open("rb") as metadata_file:
                     mapper_metadata: dict = pickle.load(metadata_file)
 
+                # We need to load in the path to the timestamps for the native eye video. For some reason, 
+                # these do not exactly align with the 3d eye states. 
+                native_dir: pathlib.Path = raw_subject_dir / activity_name / "Neon" / recording_number / "native_recording_data"
+                eye_time_paths: list[pathlib.Path] = list(native_dir.rglob("Neon Sensor Module v1 ps1.time"))
+                if len(eye_time_paths) != 1:
+                    raise ValueError(f"Expected exactly one eye video timestamp file beneath {native_dir}; found {eye_time_paths}")
+
+                # Match the world video, including blank frames with unknown AGC settings.
+                world_metadata: pd.DataFrame = world_util.world_metadata_from_chunks(
+                    str(gka_raw_dir), fill_missing_frames=True, verbose=verbose
+                )
+                with (gka_raw_dir / "config.pkl").open("rb") as config_file:
+                    gka_config: dict = dill.load(config_file)
+
                 # Neon stream names match the CSV filenames without the extension.
                 timestamp_paths: dict[str, dict] = {
-                    "gka": {"world": gka_raw_dir, "ms": gka_raw_dir},
+                    "gka": {"world": world_metadata["timestamp"].to_numpy(), "ms": gka_raw_dir},
                     "neon": {
                         "raw": {
                             name: eye_data_data_dir / f"{name}.csv"
@@ -1925,10 +1931,11 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                         },
                         "egocentric_video_mapper_results": {
                             name: mapper_data_dir / f"{name}.csv"
-                            for name in ("alternative_camera_timestamps", "alternative_camera_gaze")
+                            for name in ("alternative_camera_timestamps", "alternative_camera_gaze", "cleaned_eye_data")
                         },
                     },
                 }
+                timestamp_paths["neon"]["raw"]["eye_video"] = np.fromfile(eye_time_paths[0], dtype=np.int64)
 
                 # This will generate a common time base for all of the sensors before
                 # we begin processing them.
@@ -1943,6 +1950,7 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
 
                     # First, let's create the overarching metadata group
                     metadata_group: h5py.Group = intermediate_output.create_group("metadata", track_order=True)
+                    
                     # Then, below that, another group for timestampAlignment
                     metadata_alignment_group: h5py.Group = metadata_group.create_group("timestampAlignment", track_order=True)
 
@@ -1951,9 +1959,20 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                     metadata_egocentric_mapper_group: h5py.Group = metadata_group.create_group("egocentricMapper")
                     sensors_utility._write_hdf5_metadata(metadata_egocentric_mapper_group, mapper_metadata)
 
-                    # We can make placeholders for the other sensors for now
-                    metadata_group.create_group("GKA")
-                    metadata_group.create_group("Neon")
+                    # Save the recording configuration and the settings for each world frame.
+                    metadata_gka_group: h5py.Group = metadata_group.create_group("GKA")
+                    sensors_utility._write_hdf5_metadata(metadata_gka_group.create_group("config"), gka_config)
+                    
+                    metadata_world_group: h5py.Group = metadata_gka_group.create_group("worldVideo")
+                    agc_group: h5py.Group = metadata_world_group.create_group("agcSettings")
+                    for column in world_metadata.columns:
+                        if column != "timestamp":
+                            agc_group.create_dataset(column, data=world_metadata[column].to_numpy())
+
+                    # Save the cleaning settings before removing the staged files.
+                    metadata_cleaning_group: h5py.Group = metadata_group.create_group("Neon/eyeCleaning")
+                    with (mapper_data_dir / "eye_cleaning_metadata.pkl").open("rb") as metadata_file:
+                        sensors_utility._write_hdf5_metadata(metadata_cleaning_group, pickle.load(metadata_file))
 
                     # Then, let's make the data groups, such as GKA and Neon
                     # Create groups and arrays for GKA data first
@@ -1992,28 +2011,34 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                         tables.append((csv_path, egocentric_mapper_group, sensors_utility.string_to_hdf5_field_name(name)))
 
                     # Create the IMU and eye data groups relative to /Neon.
-                    for name, group_path in (
-                        ("imu", "IMU"),
-                        ("3d_eye_states", "eyeData/3dEyeStates"),
-                        ("gaze", "eyeData/gaze"),
-                        ("blinks", "eyeData/blinks"),
+                    for source, name, group_path in (
+                        ("raw", "imu", "IMU"),
+                        ("raw", "3d_eye_states", "eyeData/raw/3dEyeStates"),
+                        ("raw", "gaze", "eyeData/raw/gaze"),
+                        ("raw", "blinks", "eyeData/raw/blinks"),
+                        ("egocentric_video_mapper_results", "cleaned_eye_data", "eyeData/cleaned"),
                     ):
                         # Create the group under Neon
                         neon_stream_group: h5py.Group = neon_group.create_group(group_path)
-                        tables.append((timestamp_paths["neon"]["raw"][name], neon_stream_group, "data"))
+                        tables.append((timestamp_paths["neon"][source][name], neon_stream_group, "data"))
 
                         # Create the timestamp datasets for this table
-                        neon_stream_group.create_dataset("commonTUncorrected", data=aligned_timestamps["neon"]["raw"][name])
-                        neon_stream_group.create_dataset(
-                            "commonTCorrected", shape=aligned_timestamps["neon"]["raw"][name].shape,
-                            dtype=np.float64, fillvalue=np.nan,
-                        )
+                        neon_stream_group.create_dataset("commonTUncorrected", data=aligned_timestamps["neon"][source][name])
+                        # Only the IMU needs a roll correction relative to the Neon scene clock.
+                        if name == "imu":
+                            neon_stream_group.create_dataset(
+                                "commonTCorrected", shape=aligned_timestamps["neon"][source][name].shape,
+                                dtype=np.float64, fillvalue=np.nan,
+                            )
+                        else:
+                            neon_stream_group.create_dataset("commonTCorrected", data=aligned_timestamps["neon"][source][name])
 
                     # Save the mapper and Neon tables in the same format.
                     for csv_path, group, dataset_name in tables:
                         table: pd.DataFrame = pd.read_csv(csv_path)
-                        if "commonTUncorrected" in group and len(table) != len(group["commonTUncorrected"]):
-                            raise ValueError(f"Row count in {csv_path} does not match its aligned timestamps")
+                        if group != egocentric_mapper_group:
+                            if len(table) != len(group["commonTUncorrected"]):
+                                raise ValueError(f"Row count in {csv_path} does not match its aligned timestamps")
 
                         # We rename the columns of the table so it uses camelCase
                         table = table.rename(columns=sensors_utility.string_to_hdf5_field_name)
@@ -2033,6 +2058,7 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
 
                     # GKA is the reference clock, so alignment leaves its world timestamps unchanged.
                     gka_world_video_group.create_dataset("timestampS", data=aligned_timestamps["gka"]["world"])
+                    metadata_world_group["timestampS"] = gka_world_video_group["timestampS"]
 
                     # Keep the original Neon scene timestamps just as we do for the eye and IMU tables.
                     scene_timestamps: pd.DataFrame = pd.read_csv(
@@ -2071,7 +2097,7 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                             timestamps = aligned_timestamps["gka"].get("world")
                         else:
                             if("eye" in video_type):
-                                timestamps = aligned_timestamps["neon"]["raw"].get("3d_eye_states")
+                                timestamps = aligned_timestamps["neon"]["raw"].get("eye_video")
                             else:
                                 timestamps = aligned_timestamps["neon"]["raw"].get("world_timestamps")
 
@@ -2147,7 +2173,7 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
 
 
                     # Save the corrected time for our sensors
-                    neon_eye_video_group["commonTCorrected"][:] = aligned_timestamps["neon"]["raw"]["3d_eye_states"]
+                    neon_eye_video_group["commonTCorrected"][:] = aligned_timestamps["neon"]["raw"]["eye_video"]
                     gka_world_video_group["commonTCorrected"][:] = roll_alignment["worldTimeS"]
                     neon_scene_video_group["commonTCorrected"][:] = roll_alignment["sceneTimeS"]
                     neon_group["IMU"]["commonTCorrected"][:] = roll_alignment["imuTimeS"]
@@ -2194,94 +2220,6 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
     return
 
 
-def _align_gaze_to_raw_world_frames(
-    recording_path: str,
-    mapper_dir: str,
-    raw_neon_dir: str ,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Find the nearest cleaned gaze sample for each recorded world frame.
-
-    Args:
-        recording_path: Raw GKA recording-number directory.
-        mapper_dir: Directory containing the mapper exports and cleaned gaze.
-        raw_neon_dir: Raw Neon export or recording-number directory.
-
-    Returns:
-        An (N, 2) array of gaze x and y in pixels and an (N,) array of ocular
-        torsion in degrees, both in stored frame order.
-
-    Notes:
-        Matching uses GKA seconds. Ties use the earlier gaze sample. Frames
-        outside gaze coverage use the first or last gaze sample. Invalid gaze
-        measurements retain their NaN values.
-    """
-
-    # First, let's get the timestamps for the frames that we actually recorded.
-    # The mapper uses filled frames for alignment, but only stored frames need gaze
-    gka_world_time_s: np.ndarray = world_util.world_timestamps_from_chunks(
-        recording_path, fill_missing_frames=False,
-    )
-    if(len(gka_world_time_s) == 0 or not np.all(np.isfinite(gka_world_time_s))
-            or np.any(gka_world_time_s[1:] <= gka_world_time_s[:-1])):
-        raise ValueError(f"Invalid stored world timestamps: {recording_path}")
-
-    # Check that the recorded image count agrees with the timestamp vector
-    frame_count: int = sum(
-        len(np.load(data_path, mmap_mode="r"))
-        for _, data_path in sensors_utility.group_sensors_files(recording_path)["W"]
-    )
-    if(frame_count != len(gka_world_time_s)):
-        raise ValueError(f"Frame/metadata length mismatch: {recording_path}")
-
-    # Load the cleaned measurements and recover the Neon timestamp of each row
-    gaze: pd.DataFrame = pd.read_csv(os.path.join(mapper_dir, "cleaned_eye_data.csv"))
-    gaze_neon_time_ns: np.ndarray = gaze["timestamp [ns]"].to_numpy()
-
-    if(len(gaze_neon_time_ns) == 0 or not np.all(np.isfinite(gaze_neon_time_ns)) or np.any(gaze_neon_time_ns[1:] <= gaze_neon_time_ns[:-1])):
-        raise ValueError("Cleaned gaze timestamps must be nonempty, finite, and strictly increasing")
-
-    # Let's use the filled world timeline to convert each Neon stream to GKA
-    # seconds. Keep the cleaned gaze separate from the full mapped gaze export
-    raw_files: tuple[str, ...] = ("3d_eye_states", "gaze", "blinks", "imu", "world_timestamps")
-
-    # In this case, we only need the world camera timestamps from GKA
-    gka_files: dict[str, str | None] = {
-        "world": recording_path,
-        "ms": None,
-    }
-
-    # Pass the exact CSV paths and the cleaned gaze timestamps we already loaded.
-    export_dir: pathlib.Path = _get_neon_export_dir(pathlib.Path(raw_neon_dir))
-    mapper_path: pathlib.Path = pathlib.Path(mapper_dir)
-    neon_files: dict[str, dict[str, pathlib.Path | np.ndarray]] = {
-        "raw": {filename: export_dir / f"{filename}.csv" for filename in raw_files},
-        "egocentric_video_mapper_results": {
-            "alternative_camera_timestamps": mapper_path / "alternative_camera_timestamps.csv",
-            "alternative_camera_gaze": mapper_path / "alternative_camera_gaze.csv",
-            "cleaned_eye_data": gaze_neon_time_ns,
-        },
-    }
-
-    aligned: dict = align_sensors.align_timestamps(gka=gka_files, neon=neon_files)
-    gaze_gka_time_s: np.ndarray = aligned["neon"]["egocentric_video_mapper_results"]["cleaned_eye_data"]
-
-    # Use the same cleaned sample for gaze and torsion. Older cleaned CSVs
-    # have no torsion measurement, so retain zero roll for those recordings.
-    nearest_indices: np.ndarray = np.empty(len(gka_world_time_s), dtype=int)
-    torsion_deg: np.ndarray = np.zeros(len(gaze))
-    if "torsion [deg]" in gaze:
-        torsion_deg = gaze["torsion [deg]"].to_numpy(dtype=float)
-
-    cleaned_gaze_xy: np.ndarray = gaze[["gaze x [px]", "gaze y [px]"]].to_numpy(dtype=float)
-
-    for frame_index, frame_time_s in enumerate(gka_world_time_s):
-        # Find the gaze sample closest to this frame. If two samples are
-        # equally close, argmin gives us the earlier one
-        nearest_indices[frame_index] = np.argmin(np.abs(gaze_gka_time_s - frame_time_s))
-
-    return cleaned_gaze_xy[nearest_indices], torsion_deg[nearest_indices]
-
-
 def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026",
                                 dst_dir: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026",
                                 overwrite_existing: bool=False,
@@ -2290,16 +2228,14 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                                 verbose: bool=False,
                                 n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
                                 demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
+                                data_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                                ) -> None:
     """Run world reconstruction, then joint MS spectra, for each numbered recording.
 
-    Uses the same dataset roots, subject/activity filters, overwrite switch,
-    and progress reporting as generate_egocentric_mapper_results. The chunk
-    wrapper processes world frames first and saves W/transformed.hdf5 beneath
-    GKA/<recording_number>. Saved per-frame RGB averages then feed MS midpoint
-    windows and joint spectrum fitting, saved to M/transformed.hdf5.
-    Completed world files and completed MS files are skipped independently unless
-    overwrite_existing=True. Set both worker counts to 1 for serial processing.
+    Pair the raw GKA chunks in src_dir with the numbered intermediate.hdf5
+    in data_dir. Write processed_foveated.hdf5 and processed_median.hdf5 under
+    dst_dir/<subject>/<activity>/GKA/<recording_number> and skip completed
+    files unless overwrite_existing=True.
     """
 
     subjects_and_activities_to_process = _get_desired_subjects_and_activities(
@@ -2387,39 +2323,38 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                     recording_number,
                 )
 
+                # FLIC_data uses four-digit subject IDs, e.g. FLIC_0020 for FLIC_20.
+                intermediate_filepath: pathlib.Path = (
+                    pathlib.Path(data_dir) / f"FLIC_{_extract_num_from_id(subject_id):04d}"
+                    / activity_name / recording_number / "intermediate.hdf5"
+                )
+
                 if verbose:
                     print(f"Input: {world_recording_in}")
-                    print(f"Output: {recording_output_path}")
+                    print(f"Intermediate: {intermediate_filepath}")
 
-                # Align high-rate gaze to observed raw frames using elapsed time,
-                # retaining gaps that were filled with blanks in the mapper video.
-                mapper_dir: str = os.path.join(
-                    dst_dir, subject_id, activity_name, "Neon", recording_number,
-                    "egocentric_mapper_results",
-                )
-                raw_neon_dir = os.path.join(
-                    activity_path, "Neon", recording_number, "timeseries_and_video_export",
-                )
-                gaze_xy_px, torsion_deg = _align_gaze_to_raw_world_frames(
-                    world_recording_in, mapper_dir, raw_neon_dir,
-                )
+                # Process the recording with the measured gaze and then with the median gaze.
+                for filename, median_gaze in (("processed_foveated.hdf5", False), ("processed_median.hdf5", True)):
+                    processed_filepath: pathlib.Path = pathlib.Path(recording_output_path) / filename
 
-                # Process world data first, then MS spectra using the saved RGB averages.
-                sensors_utility.process_raw_recording(
-                    path_to_raw=world_recording_in,
-                    output_path=recording_output_path,
-                    age=subject_age,
-                    gaze_xy_px=gaze_xy_px,
-                    torsion_deg=torsion_deg,
-                    overwrite_existing=overwrite_existing,
-                    verbose=verbose,
-                    n_workers=n_workers,
-                    demosaic_n_workers=demosaic_n_workers,
-                )
+                    if verbose:
+                        print(f"Output: {processed_filepath}")
+
+                    sensors_utility.process_raw_recording(
+                        path_to_raw=world_recording_in,
+                        intermediate_filepath=intermediate_filepath,
+                        processed_filepath=processed_filepath,
+                        median_gaze=median_gaze,
+                        age=subject_age,
+                        overwrite_existing=overwrite_existing,
+                        verbose=verbose,
+                        n_workers=n_workers,
+                        demosaic_n_workers=demosaic_n_workers,
+                    )
 
 
 def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-                   dst_dir: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+                   dst_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                    overwrite_existing: bool=False,
                    subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                    subjects_and_activities_to_process: dict[int, set[str]] | None=None,
@@ -2430,7 +2365,7 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
 
     Args:
         src_dir: Raw experiment directory containing the Neon recordings.
-        dst_dir: Processing experiment directory containing the mapper results.
+        dst_dir: FLIC_data experiment directory containing the mapper results.
         overwrite_existing: Reprocess recordings even when all requested outputs exist.
         subjects_and_activities_to_skip: Subject IDs mapped to activities to exclude.
             None skips nothing. Exclusions take precedence over the process selection.
@@ -2441,7 +2376,7 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
 
     Returns:
         None. Writes the following files under
-        dst_dir/<subject>/<activity>/Neon/<recording_number>/egocentric_mapper_results/:
+        dst_dir/FLIC_<four-digit ID>/<activity>/<recording_number>/egocentricMapperOutput/:
 
             cleaned_eye_data.csv      Elapsed time [s], original Neon timestamp [ns],
                                       cleaned pupil, eyelid, and mapped gaze measurements.
@@ -2531,12 +2466,11 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
 
             # Iterate over the number of recordings 
             for recording_number in recording_numbers:
-                # Create the output for this numbered recording 
-                output_dir: str = os.path.join(
-                    dst_dir, subject_id, activity_name, "Neon", recording_number
-                )
                 # Keep cleaned gaze beside this recording's mapper metadata/CSVs.
-                mapper_dir: str = os.path.join(output_dir, "egocentric_mapper_results")
+                mapper_dir: str = os.path.join(
+                    dst_dir, f"FLIC_{_extract_num_from_id(subject_id):04d}", activity_name,
+                    recording_number, "egocentricMapperOutput"
+                )
                 output_path: str = os.path.join(mapper_dir, "cleaned_eye_data.csv")
                 metadata_path: str = os.path.join(mapper_dir, "eye_cleaning_metadata.pkl")
                 plot_path: str = os.path.join(mapper_dir, "eye_cleaned_vs_raw.pdf")
