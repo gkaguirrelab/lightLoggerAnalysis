@@ -577,6 +577,7 @@ def adjust_alignment_from_roll(
     poor_se_ms: float=5.0,
     rotation: dict | None=None,
     buffer_size: int=100,
+    random_seed: int=42,
 ) -> dict:
     """Adjust the alignment of the IMU and both world videos using head roll.
 
@@ -603,6 +604,7 @@ def adjust_alignment_from_roll(
         good_se_ms, poor_se_ms: Quality thresholds for the median standard error in ms.
         rotation: Reuse a previous result's rotation dictionary. Both videos can then be None.
         buffer_size: Maximum number of grayscale frames queued when decoding a video path.
+        random_seed: Seed for frame matching and bootstrap resampling for this recording.
 
     Returns:
         A dictionary with the corrected timestamps (sceneTimeS, worldTimeS, imuTimeS),
@@ -695,7 +697,7 @@ def adjust_alignment_from_roll(
 
     # Let's go through one video at a time. At 30 Hz for Neon and 120 Hz
     # for GKA, the default steps give us about 30 comparisons per second.
-    rng = np.random.default_rng()
+    rng: np.random.Generator = np.random.default_rng(random_seed)
     start_time, end_time = time_range_s
     rotations: dict = {}
 
@@ -849,6 +851,7 @@ def adjust_alignment_from_roll(
             "goodSEms": good_se_ms, "poorSEms": poor_se_ms, "bufferSize": buffer_size,
             "maxLagS": max_lag_s, "minBlockCorr": min_block_correlation, "nBoot": num_bootstraps,
             "bootSegmentS": segment_duration, "nFeatures": num_features, "minInliers": min_inliers,
+            "randomSeed": random_seed,
         },
     }
 
