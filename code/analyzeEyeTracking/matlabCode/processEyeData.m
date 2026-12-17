@@ -1,6 +1,33 @@
 % =========================================================================
 % Pupil Labs Data Cleaning, Imputation, Kinematic Smoothing, and OCR Routine
 % =========================================================================
+%
+% IMU clock correction for the counter-roll torsion (section 8)
+% -------------------------------------------------------------------------
+% The Neon IMU timestamps run about 30 ms late relative to the gaze and
+% eye-state timestamps, with a slow drift. alignClocksFromRoll measures
+% this. Without the correction the torsion trails head roll by that amount.
+% The other cleaned vectors are on the gaze clock and need no correction.
+%
+% Supply the correction in one of two ways (the first found is used):
+%   1. A variable imu_time_correction in the workspace before running this
+%      script: a table with variables "timestamp [ns]" and
+%      "correction [s]", or an n x 2 numeric matrix with those columns.
+%   2. A file named params.imu_time_correction_file (default
+%      imu_time_correction.csv) in the working folder, with those columns.
+% The correction is matched to imu.csv by timestamp, not by row, and
+% added to the IMU times. If none is found, a warning is issued and the
+% IMU timestamps are used as they are.
+%
+% Making the correction from alignClocksFromRoll (reference "scene", the
+% default), with imuTimeS built from the imu.csv timestamps in row order:
+%   A = alignClocksFromRoll(imuTimeS, imu.("gyro y [deg/s]"), ...);
+%   imu_time_correction = table(imu.("timestamp [ns]"), A.imuTimeS - imuTimeS, ...
+%       'VariableNames', {'timestamp [ns]', 'correction [s]'});
+%   writetable(imu_time_correction, 'imu_time_correction.csv');
+% Use the per-sample difference, not offsetScene.fitFun: the fit is a
+% function of time on the common clock, and evaluating it on another time
+% origin misplaces the drift.
 
 % 0. Analysis Parameters, Thresholds, and Sensor Dimensions
 % -------------------------------------------------------------------------
@@ -65,6 +92,9 @@ params.ocr_dynamic_gain = 0.5;  % Counter-roll gain for dynamic head roll
 params.ocr_crossover_hz = 0.5;  % Corner frequency of complementary filters [Hz]
 params.ocr_rolloff_hz   = 15.0; % Low-pass corner of dynamic term [Hz]
 
+% IMU clock correction (see the header)
+params.imu_time_correction_file = 'imu_time_correction.csv';
+
 % =========================================================================
 % 1. Load Data Files
 % =========================================================================
@@ -85,6 +115,23 @@ if has_imu
     opts_imu = detectImportOptions('imu.csv');
     opts_imu.VariableNamingRule = 'preserve';
     imu_data = readtable('imu.csv', opts_imu);
+
+    % IMU clock correction: a workspace variable, else a file, else none
+    if exist('imu_time_correction', 'var') == 1
+        imu_corr = imu_time_correction;
+    elseif isfile(params.imu_time_correction_file)
+        opts_corr = detectImportOptions(params.imu_time_correction_file);
+        opts_corr.VariableNamingRule = 'preserve';
+        imu_corr = readtable(params.imu_time_correction_file, opts_corr);
+    else
+        imu_corr = [];
+        warning('processEyeData:noImuCorrection', ...
+            ['No IMU clock correction found; the torsion will trail head roll by ' ...
+             'the IMU clock lag (about 30 ms). See the header.']);
+    end
+    if istable(imu_corr)
+        imu_corr = [double(imu_corr.("timestamp [ns]")), double(imu_corr.("correction [s]"))];
+    end
 end
 
 % =========================================================================
@@ -294,7 +341,30 @@ gaze_y_final        = smoothdata(gaze_y_clean, 'sgolay', w);
 % 8. Ocular Counter-Roll (OCR) Torsion from IMU
 % =========================================================================
 if has_imu && (params.ocr_static_gain ~= 0 || params.ocr_dynamic_gain ~= 0)
-    imu_t_sec          = (imu_data.("timestamp [ns]") - t_ns(1)) / 1e9;
+    % Times relative to the first gaze sample. Differences are taken in
+    % double after subtracting t_ns(1); integer division would round to
+    % whole seconds.
+    imu_ns    = double(imu_data.("timestamp [ns]"));
+    imu_t_sec = (imu_ns - double(t_ns(1))) / 1e9;
+
+    % Put the IMU on the gaze clock. The correction is matched by
+    % timestamp; it varies slowly, so linear interpolation is exact enough.
+    if ~isempty(imu_corr)
+        [corr_ns, iu] = unique(imu_corr(:, 1));
+        corr_s = interp1(corr_ns, imu_corr(iu, 2), imu_ns, 'linear', NaN);
+        n_out  = nnz(isnan(corr_s));
+        if n_out > 0
+            % IMU samples outside the correction's range take the nearest value
+            corr_s(isnan(corr_s)) = interp1(corr_ns, imu_corr(iu, 2), ...
+                imu_ns(isnan(corr_s)), 'nearest', 'extrap');
+            if n_out > 0.01 * numel(imu_ns)
+                warning('processEyeData:imuCorrectionRange', ...
+                    '%d IMU samples lie outside the correction''s time range.', n_out);
+            end
+        end
+        imu_t_sec = imu_t_sec + corr_s;
+    end
+
     imu_roll_rate_degs = imu_data.("gyro y [deg/s]");
     imu_roll_deg       = imu_data.("roll [deg]");
 
