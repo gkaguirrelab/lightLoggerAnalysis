@@ -530,7 +530,7 @@ def find_frame_index(video_path: str,
 
     The video is searched in batches using :func:`destruct_video`
     so that only ``chunk_size`` decoded frames are held in memory at once.
-    Two-dimensional targets are matched against grayscale frames, while
+    Two-dimensional targets are matched against the first RGB channel, while
     three-dimensional targets are matched against RGB frames.
 
     Args:
@@ -596,7 +596,7 @@ def destruct_video(video_path: str, start_frame: int=0, end_frame: int=float("in
     """Decompose a video into individual frames within a given range.
 
     Reads frames from start_frame to end_frame (exclusive), optionally
-    converting to grayscale. Frames can be returned as a numpy array or
+    keeping only the first RGB channel. Frames can be returned as a numpy array or
     streamed to a multiprocessing Queue with a None sentinel at the end.
 
     Args:
@@ -604,7 +604,7 @@ def destruct_video(video_path: str, start_frame: int=0, end_frame: int=float("in
         start_frame: First frame index to read (supports negative indexing).
         end_frame: Last frame index (exclusive). Use float("inf") for all
             remaining frames. Supports negative indexing.
-        is_grayscale: If True, converts frames to grayscale.
+        is_grayscale: If True, return RGB channel zero as a 2D frame.
         q: Optional multiprocessing Queue for streaming frames. When
             provided, frames are put into the queue instead of returned.
         stop_event: Optional multiprocessing Event to signal early stop.
@@ -647,8 +647,8 @@ def destruct_video(video_path: str, start_frame: int=0, end_frame: int=float("in
                 if q is None:
                     raise RuntimeError(f"Could not read frame {frame_num} from {video_path}")
                 break
-            conversion = cv2.COLOR_BGR2GRAY if is_grayscale else cv2.COLOR_BGR2RGB
-            frame = cv2.cvtColor(frame, conversion)
+            # OpenCV decodes BGR. Copy RGB channel zero so queued frames only retain one plane.
+            frame = frame[:, :, 2].copy() if is_grayscale else cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             if q is None:
                 frames[frame_num - start_frame] = frame
             else:

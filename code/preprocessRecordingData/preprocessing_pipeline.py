@@ -85,8 +85,7 @@ def process_subjects(
     verbose: bool=True,
     *,
     raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-    processing_dir: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-    data_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+    data_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
     n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
 ) -> None:
@@ -113,8 +112,8 @@ def process_subjects(
             After cleanup, regenerate the staged inputs before rebuilding.
         verbose: Show subject and activity progress bars, stage messages, and eye-cleaning plots.
         raw_dir: Directory containing the already acquired raw recordings.
-        processing_dir: Shared output root for videos, mapping, and transformation.
-        data_dir: Destination for intermediate files and temporary sensor inputs.
+        data_dir: FLIC_data experiment root for staged inputs, intermediate.hdf5
+            and both processed files, grouped by subject, activity and recording.
         n_workers: Number of workers for world-frame imputation.
         demosaic_n_workers: Number of workers for world-frame demosaicing.
 
@@ -309,7 +308,6 @@ def process_subjects(
                 run_transformation_pipeline(
                     src_dir=raw_dir,
                     data_dir=data_dir,
-                    dst_dir=processing_dir,
                     subjects_and_activities_to_process=subject_and_activity,
                     overwrite_existing=overwrite_existing.get("run_transformation_pipeline", False),
                     verbose=verbose,
@@ -661,7 +659,7 @@ def _get_neon_export_dir(export_root: pathlib.Path) -> pathlib.Path:
 def combine_and_align_processed_data(
     raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
     processing_dir_path: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-    data_dir_path: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+    data_dir_path: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
     overwrite_existing: bool=False,
     subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
     subjects_and_activities_to_process: dict[int, set[str]] | None=None,
@@ -1039,7 +1037,7 @@ def combine_and_align_processed_data(
 def align_recording_sensors(
     raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
     processing_dir_path: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-    data_dir_path: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+    data_dir_path: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
     overwrite_existing: bool=False,
     subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
     subjects_and_activities_to_process: dict[int, set[str]] | None=None,
@@ -1178,7 +1176,7 @@ def align_recording_sensors(
 
 
 def populate_FLIC_data(raw_dir_path: str,
-                       data_dir_path: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+                       data_dir_path: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                        subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                        subjects_and_activities_to_process: dict[int, set[str]] | None=None,
                        overwrite_existing: bool=False,
@@ -1368,7 +1366,7 @@ def populate_FLIC_data(raw_dir_path: str,
 
 
 def generate_world_videos(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects", 
-                          dst_dir: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects", 
+                          dst_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                           subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                           subjects_and_activities_to_process: dict[int, set[str]] | None=None,
                           overwrite_existing: bool=False,
@@ -1509,7 +1507,7 @@ def generate_world_videos(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdo
 
 
 def generate_egocentric_mapper_results(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects", 
-                                       dst_dir: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+                                       dst_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                                        refresh_time_threshold_sec: float=0.5 ,
                                        render_video: bool= False,
                                        render_video_comparison: bool= True,
@@ -1721,7 +1719,7 @@ def _update_intermediate_torsion(neon_group: h5py.Group, imu_path: pathlib.Path,
 
 
 def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-                               data_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+                               data_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                                subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                                subjects_and_activities_to_process: dict[int, set[str]] | None=None,
                                overwrite_existing: bool=False,
@@ -1821,8 +1819,9 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
         GKA/worldVideo/timestampS stores the original GKA timestamps in seconds
         with interpolated timestamps for missing frames within and between chunks.
 
-        Each frames dataset contains uint8 RGB images shaped (N, H, W, 3),
-        chunked one frame at a time. MS data has one row per reading and one
+        World and Eye store the first RGB channel as (N, H, W). Scene stores
+        RGB as (N, H, W, 3). All three use uint8 and one frame per chunk.
+        MS data has one row per reading and one
         column per channel. Neon data uses compound records with camelCase
         field names and one record per CSV row.
 
@@ -2130,9 +2129,11 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                             )
 
                         # Create one entry per video frame and its corresponding timestamp
+                        is_grayscale: bool = video_type in ("worldVideo", "eyeVideo")
                         frames: h5py.Dataset = video_group.create_dataset(
-                            "frames", shape=(frame_count, frame_height, frame_width, 3), dtype=np.uint8,
-                            chunks=(1, frame_height, frame_width, 3)
+                            "frames", dtype=np.uint8,
+                            shape=(frame_count, frame_height, frame_width, 3) if not is_grayscale else (frame_count, frame_height, frame_width),
+                            chunks=(1, frame_height, frame_width, 3) if not is_grayscale else (1, frame_height, frame_width)
                         )
                         video_group.create_dataset("commonTUncorrected", data=timestamps, dtype=np.float64)
 
@@ -2150,7 +2151,8 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                         # all HDF5 writes so only one thread ever touches the dataset.
                         with ThreadPoolExecutor(max_workers=1) as executor:
                             producer: Future[np.ndarray | None] = executor.submit(
-                                video_io.destruct_video, video_path, end_frame=frame_count, q=frame_queue, stop_event=stop
+                                video_io.destruct_video, video_path, end_frame=frame_count,
+                                is_grayscale=is_grayscale, q=frame_queue, stop_event=stop
                             )
 
                             # get() waits for the next frame and returns frames in decode order.
@@ -2238,22 +2240,21 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
     return
 
 
-def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026",
-                                dst_dir: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026",
+def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+                                data_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                                 overwrite_existing: bool=False,
                                 subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                                 subjects_and_activities_to_process: dict[int, set[str]] | None=None,
                                 verbose: bool=False,
                                 n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
                                 demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
-                                data_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                                ) -> None:
     """Run world reconstruction, then joint MS spectra, for each numbered recording.
 
     Pair the raw GKA chunks in src_dir with the numbered intermediate.hdf5
-    in data_dir. Write processed_foveated.hdf5 and processed_median.hdf5 under
-    dst_dir/<subject>/<activity>/GKA/<recording_number> and skip completed
-    files unless overwrite_existing=True.
+    under data_dir/FLIC_<four-digit ID>/<activity>/<recording_number>.
+    Write processed_foveated.hdf5 and processed_median.hdf5 beside that file.
+    Skip completed files unless overwrite_existing=True.
     """
 
     subjects_and_activities_to_process = _get_desired_subjects_and_activities(
@@ -2267,11 +2268,11 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
     if(not os.path.isdir(src_dir)):
         raise NotADirectoryError(f"Expected a directory: {src_dir}")
 
-    if(not os.path.exists(dst_dir)):
-        raise FileNotFoundError(f'Destination dir path: {dst_dir} does not exist')
+    if(not os.path.exists(data_dir)):
+        raise FileNotFoundError(f'Destination dir path: {data_dir} does not exist')
 
-    if(not os.path.isdir(dst_dir)):
-        raise NotADirectoryError(f"Expected a directory: {dst_dir}")
+    if(not os.path.isdir(data_dir)):
+        raise NotADirectoryError(f"Expected a directory: {data_dir}")
 
     # Retrieve the ages of all subjects. We will need this for the transformation 
     # pipeline 
@@ -2332,15 +2333,6 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                     f"World recording directory is empty: {world_recording_in}"
                 )
 
-                # Generate the output path for this recording
-                recording_output_path: str = os.path.join(
-                    dst_dir,
-                    subject_id,
-                    activity_name,
-                    "GKA",
-                    recording_number,
-                )
-
                 # FLIC_data uses four-digit subject IDs, e.g. FLIC_0020 for FLIC_20.
                 intermediate_filepath: pathlib.Path = (
                     pathlib.Path(data_dir) / f"FLIC_{_extract_num_from_id(subject_id):04d}"
@@ -2353,7 +2345,7 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
 
                 # Process the recording with the measured gaze and then with the median gaze.
                 for filename, median_gaze in (("processed_foveated.hdf5", False), ("processed_median.hdf5", True)):
-                    processed_filepath: pathlib.Path = pathlib.Path(recording_output_path) / filename
+                    processed_filepath: pathlib.Path = intermediate_filepath.with_name(filename)
 
                     if verbose:
                         print(f"Output: {processed_filepath}")
@@ -2372,7 +2364,7 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
 
 
 def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-                   dst_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+                   dst_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                    overwrite_existing: bool=False,
                    subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                    subjects_and_activities_to_process: dict[int, set[str]] | None=None,

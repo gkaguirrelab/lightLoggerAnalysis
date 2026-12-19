@@ -264,7 +264,7 @@ def _process_raw_world_helper(
         |-- fps                            scalar from config.pkl
         `-- ...                            calibration and settings from chunk zero
 
-        Frames retain float64 precision, signed values and NaNs.
+        Frames are stored as float16 with signed values and NaNs.
 
     Raises:
         AssertionError: World metadata has neither 4 legacy nor 6 modern columns,
@@ -430,7 +430,7 @@ def _process_raw_world_helper(
                     data_group.create_dataset(
                         "frames", shape=(0, *transformed_data.shape[1:]),
                         maxshape=(None, *transformed_data.shape[1:]),
-                        chunks=True, dtype=np.float64,
+                        chunks=True, dtype=np.float16,
                         compression="gzip", compression_opts=4, shuffle=True,
                     )
 
@@ -1221,7 +1221,7 @@ def process_raw_recording(
 
     # Start with the intermediate recording, excluding the three source videos.
     processed_filepath.parent.mkdir(parents=True, exist_ok=True)
-    with h5py.File(processed_filepath, "a") as output:
+    with h5py.File(processed_filepath, "w") as output:
         output.attrs["completed"] = False
 
         with h5py.File(intermediate_filepath, "r") as intermediate:
@@ -1244,10 +1244,6 @@ def process_raw_recording(
             }
 
             for group in intermediate:
-                # Replace any data left by a previous run.
-                if group in output:
-                    del output[group]
-
                 # Copy metadata and egocentricMapper in full, including all their
                 # subgroups, because they contain no intermediate videos.
                 if group not in videos_to_skip:
