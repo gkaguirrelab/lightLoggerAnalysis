@@ -24,7 +24,8 @@ def _fill_missing(values: np.ndarray, method: str, max_gap: int) -> np.ndarray:
     """Fill short stretches of missing measurements using nearby known values.
 
     Pupil and eyelid measurements use a smooth curve through known values
-    ("pchip"); gaze uses the closest known value ("nearest"). Long gaps stay
+    ("pchip"); "nearest" uses the closest known value. Gaze is filled by
+    _fill_gaze_hold_step instead, which uses "nearest" away from blinks. Long gaps stay
     missing. The input array is not changed.
 
     Args:
@@ -119,9 +120,8 @@ def _smooth_signals(values: np.ndarray, smoothing_samples: int) -> np.ndarray:
     """Reduce small fluctuations by combining nearby measurements.
 
     For pupil size and eyelid opening, use the middle value after sorting
-    nearby measurements (the median). For gaze, fit a small curved line
-    through nearby measurements and use its value at the current sample.
-    Return a new array without changing the input.
+    nearby measurements (the median). Gaze is returned unchanged. Return a
+    new array without changing the input.
 
     Args:
         values (np.ndarray):
@@ -134,10 +134,7 @@ def _smooth_signals(values: np.ndarray, smoothing_samples: int) -> np.ndarray:
         Smoothed measurements with the same shape; no known neighbors gives NaN.
 
     Notes:
-        Missing values do not contribute. The gaze curve is quadratic (a
-        parabola); with only two known values it becomes a straight line, and
-        with one it uses that value. At the beginning and end of the recording,
-        use the first or last available window to match MATLAB's behavior.
+        Missing values do not contribute to the median.
     """
 
 
@@ -150,8 +147,6 @@ def _smooth_signals(values: np.ndarray, smoothing_samples: int) -> np.ndarray:
         "gaze y [px]",
     )
     smoothed_signals: np.ndarray = np.full_like(values, np.nan)
-    sample_count: int = len(values)
-    half_window: int = smoothing_samples // 2
 
     column_index: int
     column_name: str
@@ -160,58 +155,89 @@ def _smooth_signals(values: np.ndarray, smoothing_samples: int) -> np.ndarray:
         channel_values: np.ndarray = values[:, column_index]
         is_gaze: bool = column_name in ("gaze x [px]", "gaze y [px]")
 
-        # Pupil and eyelid smoothing just takes the median of nearby samples.
-        if not is_gaze:
-            smoothed_signals[:, column_index] = sliding_window_statistic(
-                channel_values, smoothing_samples, "median"
-            )
+        # Gaze passes through unchanged so the step at lid closure stays sharp.
+        # (The previous 3-sample quadratic fit returned the data unchanged.)
+        if is_gaze:
+            smoothed_signals[:, column_index] = channel_values
             continue
 
-        # For gaze, fit a small curve separately at each sample. Keeping this
-        # as a loop makes the window selection and missing values explicit.
-        sample_index: int
-        for sample_index in range(sample_count):
-
-            window_start: int = max(0, sample_index - half_window)
-            window_stop: int = min(sample_count, sample_index + half_window + 1)
-
-            # MATLAB uses a full window at either edge for gaze. Use the
-            # first or last window, or the entire recording if it is shorter.
-            window_size: int = min(smoothing_samples, sample_count)
-            if sample_index < half_window:
-                window_start = 0
-                window_stop = window_size
-            elif sample_index >= sample_count - half_window:
-                window_start = sample_count - window_size
-                window_stop = sample_count
-
-            window_values: np.ndarray = channel_values[window_start:window_stop]
-            known_samples: np.ndarray = ~np.isnan(window_values)
-            known_count: int = int(np.sum(known_samples))
-            if known_count == 0:
-                continue
-
-            # Measure sample positions from the point we are estimating.
-            # That point is zero, so the constant term of the fitted curve
-            # is the smoothed value we want.
-            sample_positions: np.ndarray = np.arange(window_start, window_stop)
-            relative_positions: np.ndarray = sample_positions - sample_index
-            known_positions: np.ndarray = relative_positions[known_samples]
-            known_values: np.ndarray = window_values[known_samples]
-
-            # One known value can only give a constant. Two give a straight
-            # line, and three or more allow a quadratic curve (a parabola).
-            if known_count == 1:
-                smoothed_signals[sample_index, column_index] = known_values[0]
-                continue
-
-            curve_degree: int = min(2, known_count - 1)
-            curve_coefficients: np.ndarray = np.polynomial.polynomial.polyfit(
-                known_positions, known_values, curve_degree
-            )
-            smoothed_signals[sample_index, column_index] = curve_coefficients[0]
+        # Pupil and eyelid smoothing takes the median of nearby samples.
+        smoothed_signals[:, column_index] = sliding_window_statistic(
+            channel_values, smoothing_samples, "median"
+        )
 
     return smoothed_signals
+
+
+def _fill_gaze_hold_step(
+    values: np.ndarray,
+    obscured: np.ndarray,
+    aperture: np.ndarray,
+    general_max_gap: int,
+    blink_max_gap: int,
+) -> np.ndarray:
+    """Fill gaze gaps, stepping at the fullest lid closure within a blink.
+
+    A gap that overlaps the obscured mask holds the last valid gaze and takes
+    the next valid gaze from the sample with the smallest eyelid aperture
+    among the gap's obscured samples. If none of those has a finite aperture,
+    the step falls at the midpoint. Other gaps take the nearest valid value;
+    when both are equally close, the later one is used. Matches
+    imputeGazeHoldStep in processEyeData.m.
+
+    Args:
+        values (np.ndarray): One gaze coordinate; NaN marks a gap.
+        obscured (np.ndarray): Boolean mask of blink samples (with padding).
+        aperture (np.ndarray): Unmasked mean eyelid aperture [mm].
+        general_max_gap (int): Longest gap, in samples, filled when it does
+            not touch the obscured mask.
+        blink_max_gap (int): Gap limit in sample positions, counted as in
+            _fill_missing: the distance between known neighbors for an
+            interior gap, the number of missing samples at either edge.
+
+    Returns:
+        A filled copy of values.
+    """
+
+    filled: np.ndarray = values.copy()
+    n: int = len(values)
+    gap_start: np.integer
+    gap_end: np.integer
+    for gap_start, gap_end in find_event_start_ends(np.isnan(values)):
+
+        has_left: bool = gap_start > 0
+        has_right: bool = gap_end < n - 1
+        gap_length: int = int(gap_end - gap_start + 1)
+        gap_distance: int = gap_length + int(has_left and has_right)
+        touches_blink: bool = bool(np.any(obscured[gap_start : gap_end + 1]))
+        if gap_distance > blink_max_gap or (gap_length > general_max_gap and not touches_blink):
+            continue
+
+        if not has_left and not has_right:
+            continue
+        if not has_left:
+            filled[gap_start : gap_end + 1] = values[gap_end + 1]
+            continue
+        if not has_right:
+            filled[gap_start : gap_end + 1] = values[gap_start - 1]
+            continue
+
+        indices: np.ndarray = np.arange(gap_start, gap_end + 1)
+        step_at: int | None = None
+        if touches_blink:
+            gap_aperture: np.ndarray = aperture[indices].astype(float)
+            gap_aperture[~obscured[indices]] = np.nan
+            if np.any(np.isfinite(gap_aperture)):
+                step_at = int(indices[np.nanargmin(gap_aperture)])
+
+        if step_at is None:
+            use_left: np.ndarray = (indices - (gap_start - 1)) < ((gap_end + 1) - indices)
+        else:
+            use_left = indices < step_at
+        filled[indices[use_left]] = values[gap_start - 1]
+        filled[indices[~use_left]] = values[gap_end + 1]
+
+    return filled
 
 
 def find_event_start_ends(mask: np.ndarray) -> np.ndarray:
@@ -662,8 +688,8 @@ def clean_eye_data(
     pupil_change_threshold: float = 0.25,
     aperture_change_threshold: float = 0.3,
     *,
-    blink_pre_ns: int = 110_000_000,
-    blink_post_ns: int = 160_000_000,
+    blink_pre_ns: int = 0,
+    blink_post_ns: int = 50_000_000,
     gaze_x_upper_bound: int = 640,
     gaze_y_upper_bound: int = 480,
     gaze_spike_threshold: float = 40.0,
@@ -672,7 +698,7 @@ def clean_eye_data(
     blink_max_gap: int | None = None,
     max_general_gap_s: float = 0.5,
     max_blink_gap_s: float = 5.0,
-    min_inter_blink_s: float = 0.4,
+    min_inter_blink_s: float = 0.0,
     baseline_win_s: float = 3.0,
     vel_smooth_s: float = 0.015,
     drop_thresh_mm: float = 0.5,
@@ -733,10 +759,12 @@ def clean_eye_data(
             millimeters.
 
         blink_pre_ns (int):
-            Extra time to exclude before each blink, in nanoseconds.
+            Extra time to exclude before each blink, in nanoseconds. Default 0:
+            gaze and pupil are reliable up to the Neon blink onset.
 
         blink_post_ns (int):
-            Extra time to exclude after each blink, in nanoseconds.
+            Extra time to exclude after each blink, in nanoseconds. Default
+            50 ms: the pupil estimate settles about 50 ms after the blink ends.
 
         gaze_x_upper_bound (int):
             Largest accepted horizontal gaze position (x), in pixels.
@@ -763,7 +791,9 @@ def clean_eye_data(
             Longest gap caused by a blink to fill, in seconds.
 
         min_inter_blink_s (float):
-            Largest gap in seconds to join between blinks after adding extra time.
+            Largest gap in seconds to join between blinks after adding extra
+            time. Default 0: no joining, so measured gaze between the blinks
+            of a flurry is kept.
 
         baseline_win_s (float):
             Time span in seconds used to estimate the usual nearby value (median).
@@ -858,8 +888,12 @@ def clean_eye_data(
         sample. The remaining columns contain pupil diameter, average eyelid
         opening, left-minus-right eyelid opening (mm), gaze x and y (px), ocular
         torsion (degrees), and two Boolean masks. "blink" marks the original
-        Neon blink intervals. "obscured" includes inferred blinks, padding and
-        merged gaps used to exclude gaze before interpolation.
+        Neon blink intervals. "obscured" is the single mask of samples whose
+        gaze and pupil were replaced: native and inferred blinks plus padding
+        (and any joined gaps if min_inter_blink_s > 0). Across a gap that
+        overlaps it, gaze holds its last valid value and steps to the next
+        valid value at the sample of smallest eyelid aperture (fullest lid
+        closure). Gaze is not smoothed.
 
     Raises:
         ValueError: Invalid window sizes, negative padding or gaps, invalid or
@@ -868,9 +902,10 @@ def clean_eye_data(
     Notes:
         Defaults follow processEyeData.m and keep every gaze sample in the
         overlapping time range. Pupil and eyelid gaps use a smooth curve through
-        known values; gaze gaps use the nearest known value. Pupil and eyelid
-        smoothing uses nearby median values; gaze smoothing fits a small curved
-        line through nearby values. Left and right eyelid openings are cleaned
+        known values. A gaze gap that touches a blink holds the last value and
+        steps to the next at the fullest lid closure; other gaze gaps use the
+        nearest known value. Pupil and eyelid smoothing uses nearby median
+        values; gaze is not smoothed. Left and right eyelid openings are cleaned
         separately before calculating their average and difference.
 
         Gap limits count the distance between the known values on either side:
@@ -1301,12 +1336,18 @@ def clean_eye_data(
     filled_signals: np.ndarray = signals.copy()
     for column in range(len(signal_columns)):
 
-        # Fill pupil and eyelid gaps with a curve, and gaze gaps with the
-        # nearest known sample.
+        # Gaze holds its last value across a blink and steps to the next value
+        # at the fullest lid closure, so any gaze shift falls where the lid
+        # hides the image. combined_aperture is still the unmasked mean here.
         if signal_columns[column] in ("gaze x [px]", "gaze y [px]"):
-            method: str = "nearest"
-        else:
-            method = "pchip"
+            filled_signals[:, column] = _fill_gaze_hold_step(
+                signals[:, column], merged_blinks, combined_aperture,
+                general_max_gap, blink_max_gap,
+            )
+            continue
+
+        # Fill pupil and eyelid gaps with a curve.
+        method: str = "pchip"
 
         # Fill up to the blink cap, then reject entire long gaps that never
         # overlap a blink. A partly overlapping gap uses the blink cap for its
@@ -1323,8 +1364,8 @@ def clean_eye_data(
                 filled_signals[gap_start : gap_end + 1, column] = np.nan
 
 
-    # Smooth pupil and eyelid measurements with nearby medians, and gaze
-    # measurements with small fitted curves.
+    # Smooth pupil and eyelid measurements with nearby medians. Gaze is not
+    # smoothed, which keeps the step at lid closure sharp.
     smoothed_aperture_still_separate: np.ndarray = _smooth_signals(filled_signals, smoothing_samples)
 
 
@@ -1432,6 +1473,7 @@ def clean_eye_data(
         "general_max_gap": general_max_gap,
         "blink_max_gap": blink_max_gap,
         "smoothing_samples": smoothing_samples,
+        "gaze_fill": "hold, then step at minimum eyelid aperture within blinks; nearest otherwise; not smoothed",
         "ocr_static_gain": ocr_static_gain,
         "ocr_dynamic_gain": ocr_dynamic_gain,
         "ocr_crossover_hz": ocr_crossover_hz,

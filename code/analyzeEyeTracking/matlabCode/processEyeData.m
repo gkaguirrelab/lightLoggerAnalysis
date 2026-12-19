@@ -2,6 +2,31 @@
 % Pupil Labs Data Cleaning, Imputation, Kinematic Smoothing, and OCR Routine
 % =========================================================================
 %
+% Blink handling (proposed changes, 19 Dec 2026)
+% -------------------------------------------------------------------------
+% Measured on FLIC_0020 walkOutdoor (Neon raw gaze and 3d eye states,
+% 484 blinks): gaze outliers rise only after the Neon blink starts and
+% return to their background rate about 40 ms before it ends; pupil
+% outliers return to background about 50 ms after it ends. Nothing is
+% elevated before the onset. So:
+%   1. Padding around blink events is 0 ms before and 50 ms after (was
+%      110 ms and 160 ms).
+%   2. Blink events are no longer joined across short open-eye gaps
+%      (min_inter_blink_s = 0; was 0.4 s). The measured gaze between
+%      blinks in a flurry is kept.
+%   3. Gaze across a blink is held at its last valid value and steps to
+%      the next valid value at the moment of fullest lid closure (minimum
+%      eyelid aperture within the blink). Any gaze shift then falls where
+%      the lid blocks the image. Gaps that do not touch a blink keep the
+%      nearest-value fill (a step at the midpoint). Linear or pchip filling
+%      is avoided because it would create a slow image drift that never
+%      happened.
+%   4. Gaze is not smoothed. (A 3-sample Savitzky-Golay filter of degree 2
+%      returned the data unchanged in any case.)
+%   5. The output carries two masks: blink (the Neon blink intervals) and a
+%      single obscured vector (blink events, native and inferred, with the
+%      padding above). Gaze and pupil are imputed within obscured.
+%
 % IMU clock correction for the counter-roll torsion (section 8)
 % -------------------------------------------------------------------------
 % The Neon IMU timestamps run about 30 ms late relative to the gaze and
@@ -38,8 +63,8 @@ params.gaze_x_bounds_px = [0, params.sensor_width_px];
 params.gaze_y_bounds_px = [0, params.sensor_height_px];
 
 % Asymmetric blink padding [ms] (applied to pupil, eyelid aperture, & gaze)
-params.blink_pad_pre_ms  = 110;  % Pre-blink padding to catch downstroke
-params.blink_pad_post_ms = 160;  % Post-blink padding to catch slower upstroke
+params.blink_pad_pre_ms  = 0;    % Gaze and pupil are clean up to the Neon blink onset
+params.blink_pad_post_ms = 50;   % Pupil settles about 50 ms after the Neon blink end
 
 % Physiological pupil validity bounds [min, max] in mm
 params.pupil_bounds_mm = [1.5, 8.5];
@@ -76,14 +101,14 @@ params.ap_return_tol_mm       = 0.75;  % Must recover within this distance of ba
 params.pupil_spike_thresh_mm    = 0.25; % Frame-to-frame pupil jump [mm]
 params.aperture_spike_thresh_mm = 0.30; % Frame-to-frame aperture jump [mm]
 params.spike_dilation_samples   = 5;    % Dilation window for frame-to-frame spikes [samples]
-params.min_inter_blink_s        = 0.40; % Bridge padded blinks separated by <= this [s]
+params.min_inter_blink_s        = 0;    % Bridge padded blinks separated by <= this [s]; 0 = keep open-eye gaps
 
 % Imputation maximum gap limits [s]
 params.max_general_gap_s = 0.50; % General non-blink tracking loss cap [s]
 params.max_blink_gap_s   = 5.0;  % Single blink & sequential blink cluster cap [s]
 
-% Final smoothing
-params.smooth_window_samples = 3; % Median & Savitzky-Golay filter window [samples]
+% Final smoothing (pupil and eyelid aperture only; gaze is not smoothed)
+params.smooth_window_samples = 3; % Median filter window [samples]
 
 % Ocular counter-roll (OCR) torsion model parameters
 % Literature values: static ~0.1, dynamic ~0.5 (set both to 0 to disable)
@@ -289,7 +314,9 @@ for i = 1:length(apt_starts)
 end
 is_blink = is_blink | padEvents(is_blink_ap_transient_raw, t_ns, pad_ns_pre, pad_ns_post);
 
-% Bridge short inter-blink intervals so sequential blink flurries impute smoothly
+% Optionally bridge short inter-blink intervals. With min_inter_blink_s = 0
+% (the default) nothing is bridged and measured gaze between blinks is kept.
+% is_blink_merged is the single "obscured" mask returned with the output.
 is_blink_merged = bridgeShortGaps(is_blink, round(params.min_inter_blink_s * fs));
 
 % =========================================================================
@@ -325,8 +352,9 @@ max_blink_samples   = round(params.max_blink_gap_s   * fs);
 pupil_clean      = imputeWithBlinkCap(pupil_combined, 'pchip',   is_blink_merged, max_general_samples, max_blink_samples);
 aperture_L_clean = imputeWithBlinkCap(aperture_L,     'pchip',   is_blink_merged, max_general_samples, max_blink_samples);
 aperture_R_clean = imputeWithBlinkCap(aperture_R,     'pchip',   is_blink_merged, max_general_samples, max_blink_samples);
-gaze_x_clean     = imputeWithBlinkCap(gaze_x,         'nearest', gaze_mask,       max_general_samples, max_blink_samples);
-gaze_y_clean     = imputeWithBlinkCap(gaze_y,         'nearest', gaze_mask,       max_general_samples, max_blink_samples);
+% Gaze: hold, then step at the fullest lid closure within each blink
+[gaze_x_clean, gaze_y_clean] = imputeGazeHoldStep(gaze_x, gaze_y, gaze_mask, ...
+    aperture_mean_raw, max_general_samples, max_blink_samples);
 
 w = params.smooth_window_samples;
 pupil_final         = medfilt1(pupil_clean,      w, 'omitnan', 'truncate');
@@ -334,8 +362,8 @@ aperture_L_final    = medfilt1(aperture_L_clean, w, 'omitnan', 'truncate');
 aperture_R_final    = medfilt1(aperture_R_clean, w, 'omitnan', 'truncate');
 aperture_mean_final = mean([aperture_L_final, aperture_R_final], 2, 'omitnan');
 aperture_diff_final = aperture_L_final - aperture_R_final;
-gaze_x_final        = smoothdata(gaze_x_clean, 'sgolay', w);
-gaze_y_final        = smoothdata(gaze_y_clean, 'sgolay', w);
+gaze_x_final        = gaze_x_clean;   % not smoothed: keeps the step at closure sharp
+gaze_y_final        = gaze_y_clean;
 
 % =========================================================================
 % 8. Ocular Counter-Roll (OCR) Torsion from IMU
@@ -379,9 +407,15 @@ else
     torsion_deg_final = zeros(size(t_sec));
 end
 
-% Columns: [t_sec, pupil, aperture_mean, aperture_diff, gaze_x, gaze_y, torsion_deg]
+% Masks: blink = the Neon blink intervals; obscured = blink events (native
+% and inferred) with padding, the single mask within which gaze and pupil
+% are imputed. These match the Python output columns "blink" and "obscured".
+blink    = is_blink_raw;
+obscured = is_blink_merged;
+
+% Columns: [t_sec, pupil, aperture_mean, aperture_diff, gaze_x, gaze_y, torsion_deg, blink, obscured]
 cleaned_data_matrix = [t_sec, pupil_final, aperture_mean_final, aperture_diff_final, ...
-                       gaze_x_final, gaze_y_final, torsion_deg_final];
+                       gaze_x_final, gaze_y_final, torsion_deg_final, double(blink), double(obscured)];
 
 % =========================================================================
 % 9. Visualization: Raw vs. Cleaned Data Vectors
@@ -484,6 +518,68 @@ function filled = imputeWithBlinkCap(vec, method, blink_mask, max_general_sample
         e = nan_ends(k);
         if (e - s + 1) > max_general_samples && ~any(blink_mask(s:e))
             filled(s:e) = NaN;
+        end
+    end
+end
+
+function [gx_out, gy_out] = imputeGazeHoldStep(gx, gy, blink_mask, aperture, max_general_samples, max_blink_samples)
+    % Fill gaze gaps. A gap that overlaps blink_mask holds the last valid
+    % gaze and steps to the next valid gaze at the sample of minimum eyelid
+    % aperture among the gap's blink samples (fullest closure); without a
+    % finite aperture there it steps at the midpoint. Other gaps take the
+    % nearest valid value (ties go to the later sample). Gap limits follow
+    % imputeWithBlinkCap: an interior gap is filled if the distance between
+    % its neighbours (length + 1) is <= max_blink_samples, an edge gap if its
+    % length is; a gap longer than max_general_samples that does not touch a
+    % blink stays NaN. x and y are NaN together after masking, but each is
+    % filled from its own neighbours.
+    gx_out = fillOne(gx);
+    gy_out = fillOne(gy);
+
+    function out = fillOne(v)
+        out = v;
+        n = numel(v);
+        d = diff([false; isnan(v(:)); false]);
+        g0 = find(d == 1);
+        g1 = find(d == -1) - 1;
+        for k = 1:numel(g0)
+            s = g0(k); e = g1(k);
+            hasL = s > 1; hasR = e < n;
+            len  = e - s + 1;
+            dist = len + double(hasL && hasR);
+            inBlink = any(blink_mask(s:e));
+            if dist > max_blink_samples || (len > max_general_samples && ~inBlink)
+                continue
+            end
+            if ~hasL && ~hasR
+                continue
+            elseif ~hasL
+                out(s:e) = v(e+1);
+            elseif ~hasR
+                out(s:e) = v(s-1);
+            else
+                idx = (s:e)';
+                if inBlink
+                    ap = aperture(idx);
+                    ap(~blink_mask(idx)) = NaN;
+                    if any(isfinite(ap))
+                        [~, j] = min(ap);
+                        stepAt = idx(j);
+                    else
+                        stepAt = [];
+                    end
+                else
+                    stepAt = [];
+                end
+                if isempty(stepAt)
+                    % nearest: left if strictly closer, otherwise right
+                    useLeft = (idx - (s-1)) < ((e+1) - idx);
+                else
+                    useLeft = idx < stepAt;
+                end
+                out(idx(useLeft))  = v(s-1);
+                out(idx(~useLeft)) = v(e+1);
+            end
         end
     end
 end
