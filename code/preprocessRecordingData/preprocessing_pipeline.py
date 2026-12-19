@@ -91,7 +91,7 @@ def process_subjects(
 ) -> None:
     """Run the notebook's processing stages through world/MS transformation.
 
-    For each selected activity, copy raw Neon files into FLIC_data, generate
+    For each selected activity, stage Neon files in a temporary Desktop folder, generate
     world videos, map gaze, clean eye data and write intermediate.hdf5.
     Integrity checks and the later virtual-foveation/SPD stages are excluded.
     A stage failure prints its traceback, warns, and skips the rest of that activity.
@@ -112,7 +112,7 @@ def process_subjects(
             After cleanup, regenerate the staged inputs before rebuilding.
         verbose: Show subject and activity progress bars, stage messages, and eye-cleaning plots.
         raw_dir: Directory containing the already acquired raw recordings.
-        data_dir: FLIC_data experiment root for staged inputs, intermediate.hdf5
+        data_dir: FLIC_data experiment root for intermediate.hdf5
             and both processed files, grouped by subject, activity and recording.
         n_workers: Number of workers for world-frame imputation.
         demosaic_n_workers: Number of workers for world-frame demosaicing.
@@ -126,8 +126,8 @@ def process_subjects(
             recording numbers differ.
 
     Notes:
-        Destination roots must already exist. Selection is resolved once for
-        all stages.
+        The Desktop and data_dir must already exist. Each activity gets its own
+        temporary folder, removed when the activity finishes or fails.
 
     World-video settings match the notebook (digital gain and missing-frame
     filling enabled; calibration corrections and debayering disabled). The
@@ -153,175 +153,177 @@ def process_subjects(
     for subject_id in subject_iterator:
         activities = natsorted(selected_subjects_and_activities[subject_id])
         for activity in tqdm(activities, desc="Processing Activities", leave=False, disable=not verbose):
-            subject_and_activity: dict[int, set[str]] = {subject_id: {activity}}
-            label: str = f"FLIC_{subject_id:04d}/{activity}"
+            with tempfile.TemporaryDirectory(dir=pathlib.Path.home() / "Desktop", prefix="temp_FLIC_processing_") as processing_dir:
+                subject_and_activity: dict[int, set[str]] = {subject_id: {activity}}
+                label: str = f"FLIC_{subject_id:04d}/{activity}"
 
-            # Let's get the activity folder for the raw directory
-            raw_activity_dir: pathlib.Path = pathlib.Path(raw_dir) / f"FLIC_{subject_id}" / activity
+                # Let's get the activity folder for the raw directory
+                raw_activity_dir: pathlib.Path = pathlib.Path(raw_dir) / f"FLIC_{subject_id}" / activity
 
-            # Let's get the Neon and GKA recording numbers
-            gka_recording_numbers: set[str] = {
-                path.name for path in (raw_activity_dir / "GKA").glob("*")
-                if path.name.isdigit() and path.is_dir()
-            }
-            neon_recording_numbers: set[str] = {
-                path.name for path in (raw_activity_dir / "Neon").glob("*")
-                if path.name.isdigit() and path.is_dir()
-            }
+                # Let's get the Neon and GKA recording numbers
+                gka_recording_numbers: set[str] = {
+                    path.name for path in (raw_activity_dir / "GKA").glob("*")
+                    if path.name.isdigit() and path.is_dir()
+                }
+                neon_recording_numbers: set[str] = {
+                    path.name for path in (raw_activity_dir / "Neon").glob("*")
+                    if path.name.isdigit() and path.is_dir()
+                }
 
-            # Assert that we have all valid recording numbers 
-            assert len(gka_recording_numbers) > 0
-            assert len(neon_recording_numbers) > 0
-            assert gka_recording_numbers == neon_recording_numbers
+                # Assert that we have all valid recording numbers
+                assert len(gka_recording_numbers) > 0
+                assert len(neon_recording_numbers) > 0
+                assert gka_recording_numbers == neon_recording_numbers
 
-            # Check to see if the intermediate hdf5 files have been generated
-            data_activity_dir: pathlib.Path = pathlib.Path(data_dir) / label
-            intermediate_files_missing: bool = any(
-                not sensors_utility._is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
-                for number in gka_recording_numbers
-            )
+                # Check to see if the intermediate hdf5 files have been generated
+                data_activity_dir: pathlib.Path = pathlib.Path(data_dir) / label
+                intermediate_files_missing: bool = any(
+                    not sensors_utility._is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
+                    for number in gka_recording_numbers
+                )
 
-            # Completed intermediates have their staged inputs removed. Recreate
-            # missing inputs on an explicit rebuild, respecting each overwrite flag.
-            rebuild_intermediate = intermediate_files_missing or overwrite_existing.get("generate_intermediate_hdf5", False)
+                # Completed intermediates have their staged inputs removed. Recreate
+                # missing inputs on an explicit rebuild, respecting each overwrite flag.
+                rebuild_intermediate = intermediate_files_missing or overwrite_existing.get("generate_intermediate_hdf5", False)
 
-            if rebuild_intermediate or overwrite_existing.get("populate_FLIC_data", False):
-                if verbose:
-                    tqdm.write(f"{label} | Copying raw Neon eye data and videos")
+                if rebuild_intermediate or overwrite_existing.get("populate_FLIC_data", False):
+                    if verbose:
+                        tqdm.write(f"{label} | Copying raw Neon eye data and videos")
 
-                try:
-                    populate_FLIC_data(
-                        raw_dir_path=raw_dir,
-                        data_dir_path=data_dir,
-                        subjects_and_activities_to_process=subject_and_activity,
-                        overwrite_existing=overwrite_existing.get("populate_FLIC_data", False),
-                        verbose=verbose,
-                    )
-                except Exception as error:
-                    traceback.print_exc()
-                    warnings.warn(
-                        f"{label} | populate_FLIC_data failed: {error}. Skipping the remaining stages for this activity.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    continue
+                    try:
+                        populate_FLIC_data(
+                            raw_dir_path=raw_dir,
+                            data_dir_path=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("populate_FLIC_data", False),
+                            verbose=verbose,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | populate_FLIC_data failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
             
-            if rebuild_intermediate or overwrite_existing.get("generate_world_videos", False):
-                if verbose:
-                    tqdm.write(f"{label} | Generating world videos")
+                if rebuild_intermediate or overwrite_existing.get("generate_world_videos", False):
+                    if verbose:
+                        tqdm.write(f"{label} | Generating world videos")
 
-                try:
-                    generate_world_videos(
-                        src_dir=raw_dir,
-                        dst_dir=data_dir,
-                        subjects_and_activities_to_process=subject_and_activity,
-                        overwrite_existing=overwrite_existing.get("generate_world_videos", False),
-                        verbose=verbose,
-                        apply_digital_gain=True,
-                        apply_color_weights=False,
-                        debayer_images=False,
-                        apply_floor_ceiling=False,
-                        apply_fielding_function=False,
-                        linearize_camera_responsivity=False,
-                        fill_missing_frames=True,
-                    )
-                except Exception as error:
-                    traceback.print_exc()
-                    warnings.warn(
-                        f"{label} | generate_world_videos failed: {error}. Skipping the remaining stages for this activity.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    continue
+                    try:
+                        generate_world_videos(
+                            src_dir=raw_dir,
+                            dst_dir=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("generate_world_videos", False),
+                            verbose=verbose,
+                            apply_digital_gain=True,
+                            apply_color_weights=False,
+                            debayer_images=False,
+                            apply_floor_ceiling=False,
+                            apply_fielding_function=False,
+                            linearize_camera_responsivity=False,
+                            fill_missing_frames=True,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | generate_world_videos failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
             
-            if rebuild_intermediate or overwrite_existing.get("generate_egocentric_mapper_results", False):
-                if verbose:
-                    tqdm.write(f"{label} | Mapping Neon gaze to world videos")
+                if rebuild_intermediate or overwrite_existing.get("generate_egocentric_mapper_results", False):
+                    if verbose:
+                        tqdm.write(f"{label} | Mapping Neon gaze to world videos")
 
-                try:
-                    generate_egocentric_mapper_results(
-                        src_dir=raw_dir,
-                        dst_dir=data_dir,
-                        subjects_and_activities_to_process=subject_and_activity,
-                        overwrite_existing=overwrite_existing.get("generate_egocentric_mapper_results", False),
-                        verbose=verbose,
-                    )
-                except Exception as error:
-                    traceback.print_exc()
-                    warnings.warn(
-                        f"{label} | generate_egocentric_mapper_results failed: {error}. Skipping the remaining stages for this activity.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    continue
+                    try:
+                        generate_egocentric_mapper_results(
+                            src_dir=raw_dir,
+                            dst_dir=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("generate_egocentric_mapper_results", False),
+                            verbose=verbose,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | generate_egocentric_mapper_results failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
             
 
-            if rebuild_intermediate or overwrite_existing.get("clean_eye_data", False):
-                # Clean the eye measurements and mapped gaze for each recording.
+                if rebuild_intermediate or overwrite_existing.get("clean_eye_data", False):
+                    # Clean the eye measurements and mapped gaze for each recording.
+                    if verbose:
+                        tqdm.write(f"{label} | Cleaning eye data")
+
+                    try:
+                        clean_eye_data(
+                            src_dir=raw_dir,
+                            dst_dir=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("clean_eye_data", False),
+                            verbose=verbose,
+                            save_comparison_plot=False,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | clean_eye_data failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
+                if rebuild_intermediate:
+                    if verbose:
+                        tqdm.write(f"{label} | Generating intermediate HDF5")
+
+                    try:
+                        generate_intermediate_hdf5(
+                            raw_dir=raw_dir,
+                            processing_dir=processing_dir,
+                            data_dir=data_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("generate_intermediate_hdf5", False),
+                            verbose=verbose,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | generate_intermediate_hdf5 failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
+                # Then, run the world transformation pipeline on the world data
                 if verbose:
-                    tqdm.write(f"{label} | Cleaning eye data")
+                    tqdm.write(f"{label} | Transforming world and MS data")
 
                 try:
-                    clean_eye_data(
+                    run_transformation_pipeline(
                         src_dir=raw_dir,
-                        dst_dir=data_dir,
-                        subjects_and_activities_to_process=subject_and_activity,
-                        overwrite_existing=overwrite_existing.get("clean_eye_data", False),
-                        verbose=verbose,
-                        save_comparison_plot=False,
-                    )
-                except Exception as error:
-                    traceback.print_exc()
-                    warnings.warn(
-                        f"{label} | clean_eye_data failed: {error}. Skipping the remaining stages for this activity.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    continue
-
-            if rebuild_intermediate:
-                if verbose:
-                    tqdm.write(f"{label} | Generating intermediate HDF5")
-
-                try:
-                    generate_intermediate_hdf5(
-                        raw_dir=raw_dir,
                         data_dir=data_dir,
                         subjects_and_activities_to_process=subject_and_activity,
-                        overwrite_existing=overwrite_existing.get("generate_intermediate_hdf5", False),
+                        overwrite_existing=overwrite_existing.get("run_transformation_pipeline", False),
                         verbose=verbose,
+                        n_workers=n_workers,
+                        demosaic_n_workers=demosaic_n_workers,
                     )
                 except Exception as error:
                     traceback.print_exc()
                     warnings.warn(
-                        f"{label} | generate_intermediate_hdf5 failed: {error}. Skipping the remaining stages for this activity.",
+                        f"{label} | run_transformation_pipeline failed: {error}. Skipping the remaining stages for this activity.",
                         RuntimeWarning,
                         stacklevel=2,
                     )
                     continue
-
-            # Then, run the world transformation pipeline on the world data
-            if verbose:
-                tqdm.write(f"{label} | Transforming world and MS data")
-
-            try:
-                run_transformation_pipeline(
-                    src_dir=raw_dir,
-                    data_dir=data_dir,
-                    subjects_and_activities_to_process=subject_and_activity,
-                    overwrite_existing=overwrite_existing.get("run_transformation_pipeline", False),
-                    verbose=verbose,
-                    n_workers=n_workers,
-                    demosaic_n_workers=demosaic_n_workers,
-                )
-            except Exception as error:
-                traceback.print_exc()
-                warnings.warn(
-                    f"{label} | run_transformation_pipeline failed: {error}. Skipping the remaining stages for this activity.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                continue
 
     return
 
@@ -1718,7 +1720,8 @@ def _update_intermediate_torsion(neon_group: h5py.Group, imu_path: pathlib.Path,
     )
 
 
-def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+def generate_intermediate_hdf5(processing_dir: str,
+                               raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
                                data_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                                subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                                subjects_and_activities_to_process: dict[int, set[str]] | None=None,
@@ -1734,23 +1737,23 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
     during roll alignment.
 
     Args:
+        processing_dir: Root containing eyeData/, egocentricMapperOutput/ and
+            playableVideos/ under each FLIC_<four-digit ID>/<activity>/<recording_number>/.
         raw_dir: Root containing GKA world-camera and minispectrometer (MS)
             chunks under FLIC_<ID>/<activity>/GKA/<recording_number>/.
             Raw subject IDs are unpadded, e.g. FLIC_20.
         data_dir: Root containing FLIC_<ID>/<activity>/<recording_number>/.
             Subject IDs are padded to four digits, e.g. FLIC_0020.
-            Each numbered directory supplies eyeData/, egocentricMapperOutput/
-            and playableVideos/ and receives its own intermediate.hdf5.
+            Each numbered directory receives its own intermediate.hdf5.
         subjects_and_activities_to_skip: Numeric subject IDs mapped to activity
             names to exclude. Exclusions take precedence. None excludes nothing.
         subjects_and_activities_to_process: Numeric subject IDs mapped to sets
             of activity names. None selects all subjects and activities from
             get_subject_ids() and get_activity_names(). Each selected activity
-            includes all numbered recording directories present in data_dir.
+            includes all numbered recording directories present in processing_dir.
         overwrite_existing: If True, replace existing intermediate.hdf5 files.
             Otherwise skip only files marked completed=True. A rebuild requires
-            the three input folders. After cleanup, enable all three input
-            stages as well as this stage in process_subjects to rebuild them.
+            the three input folders, which process_subjects recreates automatically.
         verbose: Show progress for subjects, activities, MS loading and roll
             alignment.
 
@@ -1853,6 +1856,9 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
     subjects_and_activities_to_process = _get_desired_subjects_and_activities(
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
+    if not os.path.isdir(processing_dir):
+        raise NotADirectoryError(f"Expected a processing directory: {processing_dir}")
+
     # Check that the data directory actually exists
     if(not os.path.exists(data_dir)):
         raise FileNotFoundError(f'Data dir path: {data_dir} does not exist')
@@ -1870,9 +1876,11 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
 
     # Iterate over the selected subjects and their desired activities.
     for subject_id in subject_iterator:
-        # Get the subject paths for the data and raw directories
+        subject_label: str = f"FLIC_{subject_id:04d}"
+
+        # Get the subject paths for the staged inputs and raw recordings
         # FLIC_data uses FLIC_0020, while the raw drive uses FLIC_20.
-        subject_path: str = os.path.join(data_dir, f"FLIC_{subject_id:04d}")
+        subject_path: str = os.path.join(processing_dir, subject_label)
         raw_subject_dir: pathlib.Path = pathlib.Path(raw_dir) / f"FLIC_{subject_id}"
 
         # Get the desired activity paths for this subject
@@ -1901,7 +1909,9 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
             for recording_number in recording_numbers:
                 # Get the recording path and the intermediate HDF5 output path
                 recording_path: pathlib.Path = pathlib.Path(activity_path) / recording_number
-                hdf5_output_path: pathlib.Path = recording_path / "intermediate.hdf5"
+                hdf5_output_path: pathlib.Path = (
+                    pathlib.Path(data_dir) / subject_label / activity_name / recording_number / "intermediate.hdf5"
+                )
 
                 # Only skip completed recordings when we are not overwriting existing files
                 if not overwrite_existing and sensors_utility._is_hdf5_complete(hdf5_output_path):
@@ -1910,7 +1920,7 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                 # Both GKA sensors store timestamps in the same raw recording directory.
                 gka_raw_dir: pathlib.Path = raw_subject_dir / activity_name / "GKA" / recording_number
 
-                # Under data_dir, each recording has the copied Neon CSVs and the mapper outputs.
+                # Read the staged Neon CSVs, mapper outputs and videos.
                 eye_data_data_dir: pathlib.Path = recording_path / "eyeData"
                 mapper_data_dir: pathlib.Path = recording_path / "egocentricMapperOutput"
 
@@ -1959,6 +1969,7 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                 aligned_timestamps: dict = align_sensors.align_timestamps(**timestamp_paths)
 
                 # Create the intermediate HDF5 file and mark it as incomplete
+                hdf5_output_path.parent.mkdir(parents=True, exist_ok=True)
                 with h5py.File(hdf5_output_path, "w") as intermediate_output:
                     intermediate_output.attrs["completed"] = False
 
