@@ -182,9 +182,11 @@ def process_subjects(
                 for number in gka_recording_numbers
             )
 
-            # If we are missing intermediate hdf5 files or we want to overwrite existing files 
-            # here, we need to redo this stage
-            if intermediate_files_missing or overwrite_existing.get("populate_FLIC_data", False):
+            # Completed intermediates have their staged inputs removed. Recreate
+            # missing inputs on an explicit rebuild, respecting each overwrite flag.
+            rebuild_intermediate = intermediate_files_missing or overwrite_existing.get("generate_intermediate_hdf5", False)
+
+            if rebuild_intermediate or overwrite_existing.get("populate_FLIC_data", False):
                 if verbose:
                     tqdm.write(f"{label} | Copying raw Neon eye data and videos")
 
@@ -205,9 +207,7 @@ def process_subjects(
                     )
                     continue
             
-            # If we are missing intermediate hdf5 files or we want to overwrite existing files 
-            # here, we need to redo this stage
-            if intermediate_files_missing or overwrite_existing.get("generate_world_videos", False):
+            if rebuild_intermediate or overwrite_existing.get("generate_world_videos", False):
                 if verbose:
                     tqdm.write(f"{label} | Generating world videos")
 
@@ -235,9 +235,7 @@ def process_subjects(
                     )
                     continue
             
-            # If we are missing intermediate hdf5 files or we want to overwrite existing files 
-            # here, we need to redo this stage
-            if intermediate_files_missing or overwrite_existing.get("generate_egocentric_mapper_results", False):
+            if rebuild_intermediate or overwrite_existing.get("generate_egocentric_mapper_results", False):
                 if verbose:
                     tqdm.write(f"{label} | Mapping Neon gaze to world videos")
 
@@ -259,7 +257,7 @@ def process_subjects(
                     continue
             
 
-            if intermediate_files_missing or overwrite_existing.get("clean_eye_data", False) or overwrite_existing.get("generate_intermediate_hdf5", False):
+            if rebuild_intermediate or overwrite_existing.get("clean_eye_data", False):
                 # Clean the eye measurements and mapped gaze for each recording.
                 if verbose:
                     tqdm.write(f"{label} | Cleaning eye data")
@@ -282,9 +280,7 @@ def process_subjects(
                     )
                     continue
 
-            # If we are missing intermediate hdf5 files or we want to overwrite existing files 
-            # here, we need to redo this stage
-            if intermediate_files_missing or overwrite_existing.get("generate_intermediate_hdf5", False):
+            if rebuild_intermediate:
                 if verbose:
                     tqdm.write(f"{label} | Generating intermediate HDF5")
 
@@ -1705,6 +1701,25 @@ def generate_egocentric_mapper_results(src_dir: str="/Volumes/FLIC_raw/NEWscript
     return 
 
 
+def _update_intermediate_torsion(neon_group: h5py.Group, imu_path: pathlib.Path, cleaning_settings: dict) -> None:
+    """Recalculate only the cleaned torsion field once the IMU clock is aligned."""
+    # The roll fit is available only after staging the videos. Apply
+    # the per-sample change in common time to the original Neon IMU
+    # timestamps. Re-evaluating the fit on gaze time would shift the drift.
+    imu_group = neon_group["IMU"]
+    correction = pd.DataFrame({
+        "timestamp [ns]": imu_group["data"]["timestampNs"],
+        "correction [s]": imu_group["commonTCorrected"][:] - imu_group["commonTUncorrected"][:],
+    })
+    cleaned = neon_group["eyeData/cleaned/data"]
+    cleaned["torsionDeg"] = cleanEyeTracking._counter_roll_torsion(
+        imu_path, cleaned["timestampNs"],
+        cleaning_settings["ocr_static_gain"], cleaning_settings["ocr_dynamic_gain"],
+        cleaning_settings["ocr_crossover_hz"], cleaning_settings["ocr_rolloff_hz"],
+        imu_time_correction=correction,
+    )
+
+
 def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
                                data_dir: str="/Users/zacharykelly/Aguirre-Brainard Lab Dropbox/Zachary Kelly/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                                subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
@@ -1972,7 +1987,8 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                     # Save the cleaning settings before removing the staged files.
                     metadata_cleaning_group: h5py.Group = metadata_group.create_group("Neon/eyeCleaning")
                     with (mapper_data_dir / "eye_cleaning_metadata.pkl").open("rb") as metadata_file:
-                        sensors_utility._write_hdf5_metadata(metadata_cleaning_group, pickle.load(metadata_file))
+                        cleaning_settings = pickle.load(metadata_file)
+                    sensors_utility._write_hdf5_metadata(metadata_cleaning_group, cleaning_settings)
 
                     # Then, let's make the data groups, such as GKA and Neon
                     # Create groups and arrays for GKA data first
@@ -2177,6 +2193,8 @@ def generate_intermediate_hdf5(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoor
                     gka_world_video_group["commonTCorrected"][:] = roll_alignment["worldTimeS"]
                     neon_scene_video_group["commonTCorrected"][:] = roll_alignment["sceneTimeS"]
                     neon_group["IMU"]["commonTCorrected"][:] = roll_alignment["imuTimeS"]
+
+                    _update_intermediate_torsion(neon_group, timestamp_paths["neon"]["raw"]["imu"], cleaning_settings)
 
                     # MS shares the GKA clock. Its calibration offset was already applied by
                     # align_timestamps, so only apply the world-to-scene lag at each MS sample.

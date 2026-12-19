@@ -211,6 +211,7 @@ def _process_raw_world_helper(
     recording_metadata: dict,
     files: list[tuple[str | Path, str | Path]],
     gaze_xy_px: np.ndarray,
+    world_times: dict[str, np.ndarray],
     age: int | None = None,
     chunk_range: tuple[int | None, int | None] = (0, None),
     overwrite_existing: bool = False,
@@ -229,6 +230,7 @@ def _process_raw_world_helper(
         age: Optional participant age forwarded to the transformation, currently unused.
         gaze_xy_px: One row of one-based camera pixel X/Y coordinates per world frame
             in the full recording, in chunk and frame order.
+        world_times: Common timestamps from the intermediate video, including blank frames.
         torsion_deg: One ocular torsion angle in degrees per world frame, in
             the same order as gaze. None uses zero torsion throughout.
         chunk_range: Zero-based (start, stop) chunk indices; stop is exclusive.
@@ -529,9 +531,8 @@ def _process_raw_world_helper(
         assert frames_written == total_frames, f"Wrote {frames_written} of {total_frames} world frames."
 
         # Use the same frames we matched to gaze, skipping the blank frames in the intermediate video.
-        world: h5py.Group = processed_file["GKA/worldVideo"]
         for name in ("commonTUncorrected", "commonTCorrected"):
-            data_group.create_dataset(name, data=world[name][:][real_frames])
+            data_group.create_dataset(name, data=world_times[name][real_frames])
 
         # Ensure all of the data that uses this number have the correct number of values too
         for name in ("frames", "averageFrames", "coneWeights", "sceneIlluminance", "nFloor", "nCeiling",
@@ -1145,7 +1146,7 @@ def process_raw_recording(
         path_to_raw: String or Path. Existing nonempty directory of raw world/MS chunks and config.pkl.
             The configuration must be a dictionary with world FPS at
             ["sensors"]["W"]["sensor_mode"]["fps"]; it is passed to both processors.
-        intermediate_filepath: Completed intermediate.hdf5 to copy before processing the raw chunks.
+        intermediate_filepath: Completed intermediate.hdf5. Source video groups are excluded from the copy.
         processed_filepath: Full path to the processed HDF5 file.
         overwrite_existing: Rebuild the recording even if the processed file is complete.
         verbose: Display chunk progress bars.
@@ -1218,45 +1219,58 @@ def process_raw_recording(
     # Ocular torsion in degrees from the same eye sample used for each frame's gaze.
     torsion_deg: np.ndarray | None = None
 
-    # The intermediate file is complete, but this recording still needs world and MS processing.
+    # Start with the intermediate recording, excluding the three source videos.
     processed_filepath.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(processed_filepath, "a") as output:
         output.attrs["completed"] = False
 
         with h5py.File(intermediate_filepath, "r") as intermediate:
-            # Match cleaned gaze and torsion to the recorded frames before copying the videos.
+            # Keep both timelines in memory so world processing can remove blank frames
+            # even though GKA/worldVideo will be absent from the processed file.
+            world_times: dict[str, np.ndarray] = {
+                name: intermediate["GKA/worldVideo"][name][:]
+                for name in ("commonTUncorrected", "commonTCorrected")
+            }
             gaze_xy_px, torsion_deg = _align_gaze_to_raw_world_frames(path_to_raw, intermediate)
 
             # For the median gaze video, use the same gaze position for every frame.
             if median_gaze:
                 gaze_xy_px[:] = np.nanmedian(gaze_xy_px, axis=0)
 
-            # On a retry, replace only the entries supplied by the intermediate file.
-            # The world and MS helpers rebuild their own groups below.
-            for name in intermediate:
-                if name in output:
-                    del output[name]
+            # Exclude the intermediate videos from the processed file.
+            videos_to_skip: dict[str, set[str]] = {
+                "GKA": {"worldVideo"},
+                "Neon": {"sceneVideo", "eyeVideo"},
+            }
 
-            # The alignment metadata and the sensor groups share timestamp datasets.
-            # Copy them together so HDF5 preserves those links across groups.
-            # The unnamed group lets us copy the entire root without adding a level to the output.
-            temporary_group: h5py.Group = output.create_group(None)
-            intermediate.copy("/", temporary_group, name="recording")
+            for group in intermediate:
+                # Replace any data left by a previous run.
+                if group in output:
+                    del output[group]
 
-            # Link each copied entry at its original path without copying the video data again.
-            for name in intermediate:
-                output[name] = temporary_group["recording"][name]
+                # Copy metadata and egocentricMapper in full, including all their
+                # subgroups, because they contain no intermediate videos.
+                if group not in videos_to_skip:
+                    intermediate.copy(group, output)
+                    continue
 
-            # Only mark the processed file complete once both helpers have finished.
-            for name, value in intermediate.attrs.items():
-                if name != "completed":
-                    output.attrs[name] = value
+                # GKA and Neon contain intermediate videos. Copy their streams
+                # individually so we can skip just the video subgroups listed above.
+                source: h5py.Group = intermediate[group]
+                destination: h5py.Group = output.create_group(group)
+                for stream in source:
+                    if stream not in videos_to_skip[group]:
+                        source.copy(stream, destination)
+
+            # Share the corrected IMU timestamps with the alignment metadata.
+            del output["metadata/timestampAlignment/imuTimeS"]
+            output["metadata/timestampAlignment/imuTimeS"] = output["Neon/IMU/commonTCorrected"]
 
     # Process the world data first
     _process_raw_world_helper(
         processed_filepath, recording_metadata,
         files=files_by_sensor["W"],
-        age=age, gaze_xy_px=gaze_xy_px, torsion_deg=torsion_deg,
+        age=age, gaze_xy_px=gaze_xy_px, torsion_deg=torsion_deg, world_times=world_times,
         chunk_range=chunk_ranges["W"],
         overwrite_existing=overwrite_existing, verbose=verbose,
         n_workers=n_workers, demosaic_n_workers=demosaic_n_workers,

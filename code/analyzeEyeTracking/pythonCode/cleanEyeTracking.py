@@ -1,6 +1,7 @@
 """Geoff's eye-cleaning pipeline, with MATLAB reference plots and folder UI."""
 
 import pathlib
+import warnings
 from functools import partial
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -552,6 +553,23 @@ def _detect_transient_blinks(
     return inferred_blinks
 
 
+def _imu_correction_seconds(imu_ns: np.ndarray, correction: pd.DataFrame | np.ndarray) -> np.ndarray:
+    """Match per-sample clock corrections to raw Neon timestamps as in processEyeData.m."""
+    if isinstance(correction, pd.DataFrame):
+        correction = correction[["timestamp [ns]", "correction [s]"]]
+    pairs = np.asarray(correction, dtype=float)
+    if pairs.ndim != 2 or pairs.shape[1] != 2 or not len(pairs) or not np.isfinite(pairs).all():
+        raise ValueError("Expected finite IMU timestamp and correction pairs (ns, s)")
+
+    # Keep the first correction at each timestamp. np.interp holds the nearest
+    # endpoint outside the fitted interval instead of extending the drift.
+    times, first = np.unique(pairs[:, 0], return_index=True)
+    outside = np.count_nonzero((imu_ns < times[0]) | (imu_ns > times[-1]))
+    if outside > 0.01 * len(imu_ns):
+        warnings.warn(f"{outside} IMU samples lie outside the correction's time range.", stacklevel=2)
+    return np.interp(imu_ns, times, pairs[first, 1])
+
+
 def _counter_roll_torsion(
     imu_path: pathlib.Path,
     gaze_timestamps_ns: np.ndarray,
@@ -559,11 +577,12 @@ def _counter_roll_torsion(
     dynamic_gain: float,
     crossover_hz: float,
     rolloff_hz: float,
+    imu_time_correction: pd.DataFrame | np.ndarray | None = None,
 ) -> np.ndarray:
     """Estimate ocular torsion in degrees at each retained gaze sample.
 
     Use the IMU roll angle for sustained head tilt and the integrated gyro
-    for faster movements. Both measurements use the Neon clock.
+    for faster movements. Correct the IMU clock before filtering either signal.
     """
 
     # Keep the gaze timeline intact even when the recording has no IMU.
@@ -575,7 +594,20 @@ def _counter_roll_torsion(
         imu_path, usecols=["timestamp [ns]", "gyro y [deg/s]", "roll [deg]"],
         float_precision="round_trip",
     )
-    imu_time_s: np.ndarray = (imu["timestamp [ns]"].to_numpy(dtype=float) - gaze_timestamps_ns[0]) / 1e9
+    # Match MATLAB's double-precision time origin even when HDF5 stores integer ns.
+    gaze_timestamps_ns = np.asarray(gaze_timestamps_ns, dtype=np.float64)
+    imu_ns = imu["timestamp [ns]"].to_numpy(dtype=float)
+    imu_time_s = (imu_ns - gaze_timestamps_ns[0]) / 1e9
+    if imu_time_correction is None:
+        correction_path = imu_path.with_name("imu_time_correction.csv")
+        if correction_path.is_file():
+            imu_time_correction = pd.read_csv(correction_path)
+    if imu_time_correction is None:
+        warnings.warn("No IMU clock correction found. Uncorrected torsion may trail head roll by about 30 ms.",
+                      stacklevel=2)
+    else:
+        imu_time_s += _imu_correction_seconds(imu_ns, imu_time_correction)
+
     gaze_time_s: np.ndarray = (gaze_timestamps_ns - gaze_timestamps_ns[0]) / 1e9
 
     # Keep the first measurement at each timestamp and discard missing rates
@@ -669,6 +701,7 @@ def clean_eye_data(
     ocr_crossover_hz: float = 0.5,
     ocr_rolloff_hz: float = 15.0,
     plot_output_path: str | pathlib.Path | None = None,
+    imu_time_correction: pd.DataFrame | np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     """Clean eye and gaze measurements and put them on the same timeline.
 
@@ -801,6 +834,11 @@ def clean_eye_data(
 
         smoothing_samples (int):
             Number of nearby samples used for smoothing; must be positive and odd.
+
+        imu_time_correction:
+            Timestamp [ns] and additive correction [s] pairs for torsion only.
+            Accepts a two-column array or a table with "timestamp [ns]" and
+            "correction [s]". Defaults to imu_time_correction.csv beside imu.csv.
 
         ocr_static_gain, ocr_dynamic_gain (float):
             Fractions of sustained and changing head roll used for ocular torsion.
@@ -1358,6 +1396,7 @@ def clean_eye_data(
     torsion_deg: np.ndarray = _counter_roll_torsion(
         pathlib.Path(raw_neon_path) / "imu.csv", valid_gaze_timestamps_ns,
         ocr_static_gain, ocr_dynamic_gain, ocr_crossover_hz, ocr_rolloff_hz,
+        imu_time_correction=imu_time_correction,
     )
 
     _plot_summary(
