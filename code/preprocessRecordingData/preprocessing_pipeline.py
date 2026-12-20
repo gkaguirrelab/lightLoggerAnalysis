@@ -38,7 +38,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue
 from threading import Event
 import tempfile
+import time
 import traceback
+from datetime import datetime
 import h5py
 import matplotlib.pyplot as plt
 import scipy.io
@@ -76,6 +78,12 @@ import spd_util
 import world_util
 import cleanEyeTracking
 import local_llm_util
+
+# Lossless gzip level for the three videos in intermediate.hdf5 (1 fastest, 9 smallest).
+# On 300 real frames per video of FLIC_0020 walkOutdoor (M4 Max), level 1 projects
+# the videos from 101.9 to 42.6 GB with about 14 min of compression for the
+# recording; level 4 gives 42.3 GB but takes about 20 min.
+INTERMEDIATE_VIDEO_GZIP_LEVEL: int = 1
 
 
 def process_subjects(
@@ -128,6 +136,15 @@ def process_subjects(
     Notes:
         The Desktop and data_dir must already exist. Each activity gets its own
         temporary folder, removed when the activity finishes or fails.
+
+        data_dir is on the NAS, where a file cannot be edited or renamed once it
+        has arrived. intermediate.hdf5 and both processed files are therefore
+        built in local temporary folders and copied once each to data_dir under
+        their final names (sensors_utility.copy_to_nas). The transformation
+        step reads the local copy of intermediate.hdf5 when this run built it.
+        A failed copy leaves the finished file in
+        sensors_utility.COPY_FAILED_DIR. Timing logs go to
+        sensors_utility.DEFAULT_TIMING_LOG_DIR.
 
     World-video settings match the notebook (digital gain and missing-frame
     filling enabled; calibration corrections and debayering disabled). The
@@ -315,6 +332,7 @@ def process_subjects(
                         verbose=verbose,
                         n_workers=n_workers,
                         demosaic_n_workers=demosaic_n_workers,
+                        local_intermediate_dir=processing_dir,
                     )
                 except Exception as error:
                     traceback.print_exc()
@@ -1727,6 +1745,8 @@ def generate_intermediate_hdf5(processing_dir: str,
                                subjects_and_activities_to_process: dict[int, set[str]] | None=None,
                                overwrite_existing: bool=False,
                                verbose: bool=False,
+                               stage_locally: bool=True,
+                               timing_log_dir: str | pathlib.Path | None=sensors_utility.DEFAULT_TIMING_LOG_DIR,
                                ) -> None:
     """Write one intermediate HDF5 file per selected recording attempt.
 
@@ -1756,6 +1776,15 @@ def generate_intermediate_hdf5(processing_dir: str,
             the three input folders, which process_subjects recreates automatically.
         verbose: Show progress for subjects, activities, MS loading and roll
             alignment.
+        stage_locally: Build each file on the local disk, in its recording folder
+            under processing_dir, then copy it once to data_dir under its final
+            name (sensors_utility.copy_to_nas). The local copy is kept so that
+            run_transformation_pipeline can read it (local_intermediate_dir); it
+            goes when processing_dir is removed. False writes to data_dir directly.
+            Files on the NAS cannot be edited or renamed once they arrive, and
+            roll alignment reads most frames back, so staging is the default.
+        timing_log_dir: Local folder for a timing log (intermediate_<date>_<time>.log).
+            None keeps no file.
 
     Returns:
         None. Writes the following layout for each recording. Braces list
@@ -1801,7 +1830,7 @@ def generate_intermediate_hdf5(processing_dir: str,
             └── Neon/eyeCleaning/
 
     Notes:
-        Write directly to intermediate.hdf5 with completed=False. Set the
+        Write intermediate.hdf5 with completed=False. Set the
         root attribute to True only after saving all data and metadata.
         Missing or false completion flags trigger a rebuild on the next run.
         Opening the file for writing replaces any previous contents. Remove
@@ -1866,6 +1895,34 @@ def generate_intermediate_hdf5(processing_dir: str,
     if(not os.path.isdir(data_dir)):
         raise NotADirectoryError(f"Expected a directory: {data_dir}")
 
+    # Time each step, printed when verbose and saved to a local log file.
+    log: sensors_utility.TimingLog = sensors_utility.TimingLog(
+        None if timing_log_dir is None
+        else pathlib.Path(timing_log_dir) / f"intermediate_{datetime.now():%Y%m%d_%H%M%S}.log",
+        echo=verbose,
+    )
+    log(f"generate_intermediate_hdf5 on {sensors_utility.describe_machine()}; "
+        f"gzip level {INTERMEDIATE_VIDEO_GZIP_LEVEL}; stage_locally={stage_locally}")
+    try:
+        _generate_intermediate_hdf5_files(
+            processing_dir, raw_dir, data_dir, subjects_and_activities_to_process,
+            overwrite_existing, verbose, stage_locally, log,
+        )
+    finally:
+        log.close()
+
+
+def _generate_intermediate_hdf5_files(
+    processing_dir: str,
+    raw_dir: str,
+    data_dir: str,
+    subjects_and_activities_to_process: dict[int, set[str]],
+    overwrite_existing: bool,
+    verbose: bool,
+    stage_locally: bool,
+    log: sensors_utility.TimingLog,
+) -> None:
+    """Loop over the selected recordings for generate_intermediate_hdf5, which documents the arguments."""
 
     # Get the subject IDs for the subjects we want to process
     subject_ids: list[int] = sorted(subjects_and_activities_to_process)
@@ -1968,9 +2025,31 @@ def generate_intermediate_hdf5(processing_dir: str,
                 # by comparing the roll measured in each video and the IMU.
                 aligned_timestamps: dict = align_sensors.align_timestamps(**timestamp_paths)
 
+                # Build the file on the local disk beside the staged inputs, then send it
+                # to FLIC_data in one copy once it is complete (see stage_locally).
+                build_path: pathlib.Path = (
+                    recording_path / "intermediate.hdf5" if stage_locally else hdf5_output_path
+                )
+                if stage_locally:
+                    # Uncompressed video bytes from the frame counts (one timestamp per
+                    # frame) and frame sizes; gzip is expected to store about half.
+                    video_bytes: int = 0
+                    for filename, n_frames, channels in (
+                        ("GKAworldVideo.avi", len(aligned_timestamps["gka"]["world"]), 1),
+                        ("NeonsceneVideo.mp4", len(aligned_timestamps["neon"]["raw"]["world_timestamps"]), 3),
+                        ("NeoneyeVideo.mp4", len(aligned_timestamps["neon"]["raw"]["eye_video"]), 1),
+                    ):
+                        height, width = video_io.inspect_video_framesize(str(video_data_dir / filename))
+                        video_bytes += n_frames * height * width * channels
+                    sensors_utility.check_free_space(
+                        recording_path, video_bytes // 2 + 10 * 10**9, "Building intermediate.hdf5",
+                    )
+                log(f"{subject_label}/{activity_name}/{recording_number}: building {build_path}")
+                build_start: float = time.perf_counter()
+
                 # Create the intermediate HDF5 file and mark it as incomplete
-                hdf5_output_path.parent.mkdir(parents=True, exist_ok=True)
-                with h5py.File(hdf5_output_path, "w") as intermediate_output:
+                build_path.parent.mkdir(parents=True, exist_ok=True)
+                with h5py.File(build_path, "w") as intermediate_output:
                     intermediate_output.attrs["completed"] = False
 
                     # First, let's create the overarching metadata group
@@ -2139,13 +2218,21 @@ def generate_intermediate_hdf5(processing_dir: str,
                                 f"for {video_group.name}. Expected one timestamp per frame."
                             )
 
-                        # Create one entry per video frame and its corresponding timestamp
+                        # Create one entry per video frame and its corresponding timestamp.
+                        # Frames are stored with lossless gzip compression, one frame per
+                        # chunk so that single frames still read quickly. gzip is built into
+                        # every HDF5 reader (MATLAB h5read, h5py) and needs no plug-ins. In
+                        # FLIC_0020 walkOutdoor this is projected to shrink the scene video
+                        # from about 80 GB to 27 GB, the world video from 14.6 to 11.1 GB
+                        # and the eye video from 6.8 to 4.2 GB (INTERMEDIATE_VIDEO_GZIP_LEVEL).
                         is_grayscale: bool = video_type in ("worldVideo", "eyeVideo")
                         frames: h5py.Dataset = video_group.create_dataset(
                             "frames", dtype=np.uint8,
                             shape=(frame_count, frame_height, frame_width, 3) if not is_grayscale else (frame_count, frame_height, frame_width),
-                            chunks=(1, frame_height, frame_width, 3) if not is_grayscale else (1, frame_height, frame_width)
+                            chunks=(1, frame_height, frame_width, 3) if not is_grayscale else (1, frame_height, frame_width),
+                            compression="gzip", compression_opts=INTERMEDIATE_VIDEO_GZIP_LEVEL,
                         )
+                        video_start: float = time.perf_counter()
                         video_group.create_dataset("commonTUncorrected", data=timestamps, dtype=np.float64)
 
                         # Keep pending corrections distinct from valid timestamps at zero seconds.
@@ -2187,9 +2274,11 @@ def generate_intermediate_hdf5(processing_dir: str,
                         # A failed video read can end decoding early without raising an exception.
                         if written != len(frames):
                             raise RuntimeError(f"Decoded {written} of {len(frames)} expected frames from {video_path}")
+                        log(f"  {filename}: {written} frames written in {time.perf_counter() - video_start:.0f} s")
 
                     # Now that we have the videos, let's try to get the corrected timestamps
                     # via torsion correction using the frames and IMU data in the HDF5 file.
+                    roll_start: float = time.perf_counter()
                     roll_alignment: dict = align_sensors.adjust_alignment_from_roll(
                         imu=neon_group["IMU"],
                         neon_world_timestamps=aligned_timestamps["neon"]["raw"]["world_timestamps"],
@@ -2199,7 +2288,7 @@ def generate_intermediate_hdf5(processing_dir: str,
                         verbose=verbose,
                         reference="scene",
                     )
-
+                    log(f"  roll alignment: {time.perf_counter() - roll_start:.0f} s")
 
                     # Save the corrected time for our sensors
                     neon_eye_video_group["commonTCorrected"][:] = aligned_timestamps["neon"]["raw"]["eye_video"]
@@ -2243,6 +2332,13 @@ def generate_intermediate_hdf5(processing_dir: str,
                     sensors_utility._write_hdf5_metadata(metadata_alignment_group, roll_metadata)
 
                     intermediate_output.attrs["completed"] = True
+                log(f"  built in {time.perf_counter() - build_start:.0f} s "
+                    f"({build_path.stat().st_size / 1e9:.1f} GB)")
+
+                # Send the closed, complete file to FLIC_data in one copy under its final
+                # name. Keep the local copy: the transformation step reads it from there.
+                if stage_locally:
+                    sensors_utility.copy_to_nas(build_path, hdf5_output_path, keep_local=True, log=log)
 
                 # Remove staged inputs only after the completed HDF5 file has closed.
                 for directory in (eye_data_data_dir, mapper_data_dir, video_data_dir):
@@ -2259,13 +2355,23 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                                 verbose: bool=False,
                                 n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
                                 demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
+                                local_intermediate_dir: str | None=None,
+                                local_staging_dir: str | pathlib.Path | None=sensors_utility.DEFAULT_LOCAL_STAGING_DIR,
                                ) -> None:
     """Run world reconstruction, then joint MS spectra, for each numbered recording.
 
     Pair the raw GKA chunks in src_dir with the numbered intermediate.hdf5
     under data_dir/FLIC_<four-digit ID>/<activity>/<recording_number>.
-    Write processed_foveated.hdf5 and processed_median.hdf5 beside that file.
+    Write processed_foveated.hdf5 and processed_median.hdf5 beside that file,
+    in one pass that reconstructs the world frames once and foveates them twice.
     Skip completed files unless overwrite_existing=True.
+
+    local_intermediate_dir: Root with the same FLIC_<four-digit ID>/<activity>/
+    <recording_number>/intermediate.hdf5 layout on the local disk, such as the
+    processing_dir of generate_intermediate_hdf5. A complete local copy is read
+    instead of the one on the NAS. None always reads the NAS copy.
+    local_staging_dir: Where the processed files are built before one copy each
+    to data_dir; see sensors_utility.process_raw_recording. None builds in place.
     """
 
     subjects_and_activities_to_process = _get_desired_subjects_and_activities(
@@ -2350,28 +2456,44 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                     / activity_name / recording_number / "intermediate.hdf5"
                 )
 
+                # Read the local copy left by generate_intermediate_hdf5 when there is one.
+                intermediate_source: pathlib.Path = intermediate_filepath
+                if local_intermediate_dir is not None:
+                    local_intermediate: pathlib.Path = (
+                        pathlib.Path(local_intermediate_dir) / intermediate_filepath.relative_to(data_dir)
+                    )
+                    if sensors_utility._is_hdf5_complete(local_intermediate):
+                        intermediate_source = local_intermediate
+
                 if verbose:
                     print(f"Input: {world_recording_in}")
-                    print(f"Intermediate: {intermediate_filepath}")
+                    print(f"Intermediate: {intermediate_source}")
 
-                # Process the recording with the measured gaze and then with the median gaze.
-                for filename, median_gaze in (("processed_foveated.hdf5", False), ("processed_median.hdf5", True)):
-                    processed_filepath: pathlib.Path = intermediate_filepath.with_name(filename)
+                # Process the recording with the measured gaze and with the median gaze
+                # in one pass: the raw frames are reconstructed once and foveated twice.
+                outputs: tuple[tuple[str, bool], ...] = (
+                    ("processed_foveated.hdf5", False), ("processed_median.hdf5", True),
+                )
+                processed_filepaths: list[pathlib.Path] = [
+                    intermediate_filepath.with_name(filename) for filename, _ in outputs
+                ]
 
-                    if verbose:
+                if verbose:
+                    for processed_filepath in processed_filepaths:
                         print(f"Output: {processed_filepath}")
 
-                    sensors_utility.process_raw_recording(
-                        path_to_raw=world_recording_in,
-                        intermediate_filepath=intermediate_filepath,
-                        processed_filepath=processed_filepath,
-                        median_gaze=median_gaze,
-                        age=subject_age,
-                        overwrite_existing=overwrite_existing,
-                        verbose=verbose,
-                        n_workers=n_workers,
-                        demosaic_n_workers=demosaic_n_workers,
-                    )
+                sensors_utility.process_raw_recording(
+                    path_to_raw=world_recording_in,
+                    intermediate_filepath=intermediate_source,
+                    processed_filepath=processed_filepaths,
+                    median_gaze=[median_gaze for _, median_gaze in outputs],
+                    age=subject_age,
+                    overwrite_existing=overwrite_existing,
+                    verbose=verbose,
+                    n_workers=n_workers,
+                    demosaic_n_workers=demosaic_n_workers,
+                    local_staging_dir=local_staging_dir,
+                )
 
 
 def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
