@@ -458,9 +458,13 @@ WORLD_MEAN_SPATIAL_CORRECTIONS: dict[tuple[int, int], float] = {
     for shape, fielding in WORLD_FIELDING_FUNCTIONS.items()
 }
 
-# Six imputation workers are the measured baseline for 120-frame buffers.
-# See tmp/benchmark_imputation_workers.json for the worker-count comparison.
-WORLD_IMPUTATION_WORKERS: int = 6
+# Imputation splits each buffer frame by frame across workers, so the count
+# changes only the speed, never the values. Six was the measured baseline for
+# 120-frame buffers (tmp/benchmark_imputation_workers.json), but with 3,600-frame
+# chunks more workers keep helping: on an M4 Max, 6 workers took 319 ms per frame
+# and 12 took 219. Use all but two logical CPUs, at most 18 (the Mac Studio's
+# M3 Ultra has 20 performance cores).
+WORLD_IMPUTATION_WORKERS: int = min(18, max(1, (os.cpu_count() or 1) - 2))
 
 # Best measured demosaicing count for sequential 3,600-frame buffers.
 # See tmp/benchmark_demosaic_large_buffers.json for startup and warmed timings.
@@ -1521,7 +1525,7 @@ def impute_pixel_values(
 
         n_workers (int):
             Positive integer number of processes for a frame buffer, default
-            WORLD_IMPUTATION_WORKERS (6). Callers supply a valid value. Use 1
+            WORLD_IMPUTATION_WORKERS. Callers supply a valid value. Use 1
             for serial processing. Single frames are processed directly. Input
             and output use shared memory; only frame indices are sent. Script
             callers must guard their entry point with ``if __name__ ==
@@ -4979,6 +4983,7 @@ def world_transformation_pipeline(
     balance_neutral: bool = False,
     bayer_pattern: str = "BGGR",
     torsion_deg: float | np.ndarray = 0.0,
+    views: list[tuple[np.ndarray | None, float | np.ndarray]] | None = None,
 ) -> dict[str, np.ndarray | dict[str, object]]:
     """Reconstruct RGB radiance and return foveated opponent cone radiance.
 
@@ -4997,6 +5002,13 @@ def world_transformation_pipeline(
         torsion_deg (float | np.ndarray):
             Ocular torsion about the line of sight in degrees, shared or one
             value per frame. Use zero for missing or nonfinite torsion.
+
+        views (list[tuple[np.ndarray | None, float | np.ndarray]] | None):
+            Optional (gaze_xy_px, torsion_deg) pairs. Stages 1-7 and the scene
+            illuminance are computed once, and stage 8 (foveation) is run once
+            per pair. This lets one pass produce, for example, both the
+            measured-gaze and the median-gaze maps. None uses the single view
+            (gaze_xy_px, torsion_deg).
 
         age (int | None):
             Reserved for later processing; unused here.
@@ -5208,12 +5220,19 @@ def world_transformation_pipeline(
     if store_stagewise_output is True:
         stagewise_output.append(demosaiced.copy())
 
-    # Stage 8: recenter on gaze and convert RGB into opponent cone channels.
-    opponent: np.ndarray
-    cone_weights: np.ndarray
-    opponent, cone_weights = compute_foveated_opponent_map(
-        demosaiced, gaze_xy_px, torsion_deg=torsion_deg, balance_neutral=balance_neutral, azimuth=azimuth, elevation=elevation,
-    )
+    # Stage 8: recenter on gaze and convert RGB into opponent cone channels,
+    # once per requested view. Stages 1-7 above are shared by all views.
+    if views is None:
+        views = [(gaze_xy_px, torsion_deg)]
+    view_results: list[dict[str, np.ndarray]] = []
+    for view_gaze, view_torsion in views:
+        view_opponent, view_weights = compute_foveated_opponent_map(
+            demosaiced, view_gaze, torsion_deg=view_torsion, balance_neutral=balance_neutral,
+            azimuth=azimuth, elevation=elevation,
+        )
+        view_results.append({"data": view_opponent, "cone_weights": view_weights})
+    opponent: np.ndarray = view_results[0]["data"]
+    cone_weights: np.ndarray = view_results[0]["cone_weights"]
     if store_stagewise_output is True:
         stagewise_output.append(opponent.copy())
 
@@ -5267,9 +5286,11 @@ def world_transformation_pipeline(
         }
     )
 
-    # Return opponent maps and aligned per-frame measurements.
+    # Return opponent maps and aligned per-frame measurements. "data" and
+    # "cone_weights" are the first view; "views" holds every view in order.
     return {
         "data": opponent,
+        "views": view_results,
         "scene_illuminance": scene_illuminance,
         "n_floor": n_floor,
         "n_ceiling": n_ceiling,

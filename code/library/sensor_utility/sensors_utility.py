@@ -1,13 +1,19 @@
 """Utilities that operate on complete light-logger recordings."""
 
 import os
+import platform
 import re
 import shutil
+import subprocess
 import sys
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
-from collections.abc import Iterable
+from typing import Literal, TextIO
+from collections.abc import Iterable, Sequence
+from contextlib import ExitStack
 
 import dill
 import scipy.io
@@ -47,6 +53,137 @@ import align_sensors
 
 # Raw world timestamps use nanoseconds; MS timestamps use seconds.
 WORLD_NANOSECONDS_TO_SECONDS: float = 1e-9
+
+# Local staging. FLIC_raw and FLIC_data are reached through the NAS mount, where
+# each HDF5 operation is a network operation, and a file that has arrived on the
+# NAS cannot be edited or renamed while it is synced to the cloud. Output files
+# are therefore built on the local disk and sent to the NAS in one copy under
+# their final name. These folders are on the local Desktop, as in process_subjects.
+DEFAULT_LOCAL_STAGING_DIR: Path = Path.home() / "Desktop"
+DEFAULT_TIMING_LOG_DIR: Path = Path.home() / "Desktop" / "FLIC_processing_logs"
+COPY_FAILED_DIR: Path = Path.home() / "Desktop" / "FLIC_copy_failed"
+
+# Upper estimate of one processed file's size per world frame, for the free-space
+# check (FLIC_0020 walkOutdoor: 11.9 GB for 46,689 frames, about 254 kB per frame).
+PROCESSED_BYTES_PER_FRAME_ESTIMATE: int = 400_000
+
+
+class TimingLog:
+    """Timestamped progress and timing lines, printed and optionally saved to a file.
+
+    The log is kept outside the HDF5 outputs so that timing never changes them.
+    """
+
+    def __init__(self, path: str | Path | None = None, echo: bool = True) -> None:
+        """Open the log.
+
+        Args:
+            path: Text file to append to; its folder is created. None keeps no file.
+            echo: Also print each line (through tqdm, so progress bars stay intact).
+        """
+        self.path: Path | None = None if path is None else Path(path)
+        self.echo: bool = echo
+        self._file: TextIO | None = None
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._file = open(self.path, "a", buffering=1)
+
+    def __call__(self, message: str) -> None:
+        """Record one line, prefixed with the local date and time."""
+        line: str = f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}"
+        if self._file is not None:
+            self._file.write(line + "\n")
+        if self.echo:
+            tqdm.write(line)
+
+    def close(self) -> None:
+        """Close the log file, if any."""
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def __enter__(self) -> "TimingLog":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+def describe_machine() -> str:
+    """Return the host name, CPU model and logical CPU count, for timing logs."""
+    cpu: str = platform.processor() or platform.machine()
+    if sys.platform == "darwin":
+        try:
+            brand: str = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            cpu = brand or cpu
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return f"{platform.node()} | {cpu} | {os.cpu_count()} logical CPUs | Python {platform.python_version()}"
+
+
+def check_free_space(directory: str | Path, needed_bytes: int, purpose: str) -> None:
+    """Raise OSError if directory's disk has less than needed_bytes free."""
+    free: int = shutil.disk_usage(directory).free
+    if free < needed_bytes:
+        raise OSError(
+            f"{purpose} needs about {needed_bytes / 1e9:.0f} GB in {directory}, "
+            f"but only {free / 1e9:.0f} GB is free."
+        )
+
+
+def copy_to_nas(
+    local_path: str | Path,
+    final_path: str | Path,
+    keep_local: bool = False,
+    log: TimingLog | None = None,
+) -> None:
+    """Send a finished local file to its final path in one sequential copy.
+
+    The destination is written once, under its final name, and is never
+    reopened, renamed or edited afterwards: the NAS makes files unavailable
+    while it syncs them to the cloud. Only its size is checked, with stat.
+
+    Args:
+        local_path: The finished, closed file on the local disk.
+        final_path: Destination, e.g. on /Volumes/FLIC_data. Its folder is created.
+        keep_local: Keep the local file after a successful copy (for example so
+            later steps can read it locally). Otherwise it is deleted.
+        log: Where to report the copy time.
+
+    Raises:
+        OSError: The copy failed or the sizes differ. The local file is then moved
+            to COPY_FAILED_DIR (so a temporary folder's cleanup cannot remove it),
+            and the message names it. A partial file may remain at final_path and
+            may need removing by hand.
+    """
+    local_path = Path(local_path)
+    final_path = Path(final_path)
+    size: int = local_path.stat().st_size
+    start: float = time.perf_counter()
+    try:
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        # copyfile writes contents only: no metadata or permission changes after the data.
+        shutil.copyfile(local_path, final_path)
+        copied_size: int = os.stat(final_path).st_size
+        if copied_size != size:
+            raise OSError(f"copied {copied_size} of {size} bytes")
+    except BaseException as error:
+        rescue_path: Path = COPY_FAILED_DIR.joinpath(*final_path.parts[-4:])
+        rescue_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(local_path, rescue_path)
+        raise OSError(
+            f"Copying {local_path} to {final_path} failed ({error}). The finished file was kept at "
+            f"{rescue_path}. A partial file may remain at {final_path} and may need removing by hand."
+        ) from error
+
+    elapsed: float = time.perf_counter() - start
+    if log is not None:
+        log(f"copied {final_path.name} to {final_path.parent} ({size / 1e9:.1f} GB) in {elapsed:.0f} s "
+            f"({size / 1e6 / max(elapsed, 1e-9):.0f} MB/s)")
+    if not keep_local:
+        local_path.unlink()
 
 
 def group_sensors_files(recording_path: str | Path) -> dict[str, list[tuple[str, str]]]:
@@ -207,10 +344,10 @@ def _write_hdf5_metadata(group: h5py.Group, values: dict[str, object]) -> None:
 
 
 def _process_raw_world_helper(
-    processed_filepath: str | Path,
+    processed_filepath: str | Path | Sequence[str | Path],
     recording_metadata: dict,
     files: list[tuple[str | Path, str | Path]],
-    gaze_xy_px: np.ndarray,
+    gaze_xy_px: np.ndarray | Sequence[np.ndarray],
     world_times: dict[str, np.ndarray],
     age: int | None = None,
     chunk_range: tuple[int | None, int | None] = (0, None),
@@ -218,12 +355,18 @@ def _process_raw_world_helper(
     verbose: bool = False,
     n_workers: int = world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int = world_util.WORLD_DEMOSAIC_WORKERS,
-    torsion_deg: np.ndarray | None = None,
+    torsion_deg: np.ndarray | None | Sequence[np.ndarray | None] = None,
+    timing_log: "TimingLog | None" = None,
 ) -> None:
-    """Transform the full world recording into one compressed native HDF5 file.
+    """Transform the full world recording into one or more compressed native HDF5 files.
 
     Args:
-        processed_filepath: Destination HDF5 filename for the processed world recording. Parent directories are created.
+        processed_filepath: Destination HDF5 filename for the processed world recording, or a
+            list of filenames. Parent directories are created. With a list, gaze_xy_px and
+            torsion_deg are lists of the same length, one entry per file. The raw frames are
+            reconstructed (stages 1-7: linearization, imputation, fielding, radiance,
+            demosaicing) once, and only the foveation is repeated for each file, so writing
+            the measured-gaze and the median-gaze files together costs little more than one.
         recording_metadata: Configuration from config.pkl; requires a finite positive world FPS
             at ["sensors"]["W"]["sensor_mode"]["fps"].
         files: Pairs of string or Path filenames. Ordered (metadata .npy path, frame-buffer .npy path) pairs.
@@ -237,10 +380,12 @@ def _process_raw_world_helper(
             None means the beginning/end. The range must cover all world chunks.
         overwrite_existing: Rebuild the processed world groups even if the recording is complete.
         verbose: Show progress over input chunk pairs.
-        n_workers: Imputation worker count, default WORLD_IMPUTATION_WORKERS (6).
+        n_workers: Imputation worker count, default WORLD_IMPUTATION_WORKERS.
         demosaic_n_workers: Independent demosaicing worker count, default
             WORLD_DEMOSAIC_WORKERS (16). Workers are reused across chunks.
             Set both worker counts to 1 for fully serial processing.
+        timing_log: Where to report per-chunk load, compute and write times.
+            None prints them only when verbose.
 
     Returns:
         None. Writes the following layout, where N is the number of stored world frames.
@@ -276,14 +421,42 @@ def _process_raw_world_helper(
         OSError: Input arrays cannot be read or the HDF5 file cannot be written.
 
     Notes:
-        Rebuild only the processed world groups on retry. Each chunk is flushed before processing the next.
+        Rebuild only the processed world groups on retry. Each chunk is flushed after it is written.
+        Reading, computing and writing overlap: one background thread reads raw
+        chunk k+1 while chunk k is reconstructed, and another writes chunk k-1
+        to the output files meanwhile. Only the writer thread touches the
+        output files inside the chunk loop, and writes keep chunk order, so
+        the stored values are the same as with serial processing. The overlap
+        holds one extra chunk's results in memory (about 11 GB per output
+        file for 3,600 frames).
         Script callers using worker processes need an if __name__ == "__main__"
         guard. Worker benchmarks are recorded in tmp/benchmark_imputation_workers.json
         and tmp/benchmark_demosaic_large_buffers.json.
     """
 
-    if not overwrite_existing and _is_hdf5_complete(processed_filepath):
+    # Accept one output file or several. Each output has its own gaze and torsion;
+    # everything else (reconstruction, illuminance, counts, AGC) is shared.
+    if isinstance(processed_filepath, (str, Path)):
+        processed_filepaths: list[Path] = [Path(processed_filepath)]
+        gaze_list: list[np.ndarray] = [gaze_xy_px]
+        torsion_list: list[np.ndarray | None] = [torsion_deg]
+    else:
+        processed_filepaths = [Path(path) for path in processed_filepath]
+        gaze_list = list(gaze_xy_px)
+        torsion_list = [None] * len(processed_filepaths) if torsion_deg is None else list(torsion_deg)
+    if not (len(processed_filepaths) == len(gaze_list) == len(torsion_list)) or not processed_filepaths:
+        raise ValueError("Give one gaze array and one torsion array (or None) per processed file.")
+
+    # Skip outputs that are already complete unless asked to rebuild them.
+    keep: list[int] = [
+        index for index, path in enumerate(processed_filepaths)
+        if overwrite_existing or not _is_hdf5_complete(path)
+    ]
+    if not keep:
         return
+    processed_filepaths = [processed_filepaths[index] for index in keep]
+    gaze_list = [gaze_list[index] for index in keep]
+    torsion_list = [torsion_list[index] for index in keep]
 
     # Get the FPS the world captured at. We get this from the metadata file saved with the recording
     world_fps: float = float(recording_metadata["sensors"]["W"]["sensor_mode"]["fps"])
@@ -295,119 +468,85 @@ def _process_raw_world_helper(
     real_frames: np.ndarray = world_util.generate_real_dummy_frame_distribution(str(recording_path))
     total_frames: int = int(real_frames.sum())
 
-    # Each world frame in the full recording needs its own X/Y gaze pair.
-    gaze: np.ndarray = np.asarray(gaze_xy_px, dtype=float)
-    if gaze.shape != (total_frames, 2):
-        raise ValueError(
-            f"Expected gaze shape {(total_frames, 2)} for the full world recording, got {gaze.shape}."
-        )
+    # Each world frame in the full recording needs its own X/Y gaze pair, per output.
+    gazes: list[np.ndarray] = []
+    torsions: list[np.ndarray] = []
+    for view_gaze, view_torsion in zip(gaze_list, torsion_list):
+        gaze: np.ndarray = np.asarray(view_gaze, dtype=float)
+        if gaze.shape != (total_frames, 2):
+            raise ValueError(
+                f"Expected gaze shape {(total_frames, 2)} for the full world recording, got {gaze.shape}."
+            )
 
-    # Slice torsion and gaze together below so the angles stay aligned across chunks.
-    torsion: np.ndarray = np.zeros(total_frames) if torsion_deg is None else np.asarray(torsion_deg, dtype=float)
-    if torsion.shape != (total_frames,):
-        raise ValueError(f"Expected one torsion angle per world frame, got {torsion.shape} for {total_frames} frames.")
+        # Slice torsion and gaze together below so the angles stay aligned across chunks.
+        torsion: np.ndarray = np.zeros(total_frames) if view_torsion is None else np.asarray(view_torsion, dtype=float)
+        if torsion.shape != (total_frames,):
+            raise ValueError(f"Expected one torsion angle per world frame, got {torsion.shape} for {total_frames} frames.")
+        gazes.append(gaze)
+        torsions.append(torsion)
 
     # TODO: Select the corresponding gaze rows when processing a subset of the world chunks.
     start_chunk, end_chunk = chunk_range
     if (start_chunk is not None and start_chunk > 0) or (end_chunk is not None and end_chunk < len(files)):
         raise NotImplementedError("World processing currently requires the full recording.")
 
-    # Make the path to the output file if it does not already exist
-    Path(processed_filepath).parent.mkdir(parents=True, exist_ok=True)
+    # Make the paths to the output files if they do not already exist
+    for path in processed_filepaths:
+        path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Add a progress bar to the chunk iterator when verbose output is enabled.
-    file_iterator: Iterable[tuple[str | Path, str | Path]] = files
+    # Report per-chunk timings to the caller's log, or to stdout when verbose.
+    log: TimingLog = timing_log if timing_log is not None else TimingLog(echo=verbose)
+
+    # Chunk numbers in recording order, with a progress bar when verbose.
+    chunk_iterator: Iterable[int] = range(len(files))
     if verbose:
-        file_iterator = tqdm(
-            file_iterator,
-            total=len(files),
-            desc="Processing world chunks",
-        )
+        chunk_iterator = tqdm(chunk_iterator, total=len(files), desc="Processing world chunks")
 
-    with h5py.File(processed_filepath, "a") as processed_file:
-        processed_file.attrs["completed"] = False
+    def load_chunk(chunk_files: tuple[str | Path, str | Path]) -> tuple[np.ndarray, np.ndarray, float]:
+        """Load one chunk's metadata and frame buffer; runs in the reader thread."""
+        start: float = time.perf_counter()
+        metadata_path, data_path = chunk_files
+        metadata_buffer: np.ndarray = np.load(metadata_path)
+        frame_buffer: np.ndarray = np.load(data_path)
+        return metadata_buffer, frame_buffer, time.perf_counter() - start
 
-        # Rebuild only the world data if a previous run was interrupted.
-        for path in ("W", "GKA/worldProcessed", "metadata/GKA/worldProcessed"):
-            if path in processed_file:
-                del processed_file[path]
+    with ExitStack() as stack:
+        processed_files: list[h5py.File] = [
+            stack.enter_context(h5py.File(path, "a")) for path in processed_filepaths
+        ]
+        data_groups: list[h5py.Group] = []
+        metadata_groups: list[h5py.Group] = []
+        agc_groups: list[h5py.Group] = []
+        for processed_file in processed_files:
+            processed_file.attrs["completed"] = False
 
-        data_group: h5py.Group = processed_file.create_group("GKA/worldProcessed")
-        metadata_group: h5py.Group = processed_file.create_group("metadata/GKA/worldProcessed")
-        agc_group: h5py.Group = metadata_group.create_group("agcSettings")
+            # Rebuild only the world data if a previous run was interrupted.
+            for path in ("W", "GKA/worldProcessed", "metadata/GKA/worldProcessed"):
+                if path in processed_file:
+                    del processed_file[path]
 
-        # Keep track of how many frames we have written
-        frames_written: int = 0
+            data_groups.append(processed_file.create_group("GKA/worldProcessed"))
+            metadata_groups.append(processed_file.create_group("metadata/GKA/worldProcessed"))
+            agc_groups.append(metadata_groups[-1].create_group("agcSettings"))
 
-        with world_util.demosaic_worker_pool(n_workers=demosaic_n_workers) as demosaic_pool:
-            # Number the chunks in recording order.
-            for chunk_number, (metadata_path, data_path) in enumerate(file_iterator):
-                # Load the metadata and its associated frame buffer.
-                metadata_buffer: np.ndarray = np.load(metadata_path)
-                frame_buffer: np.ndarray = np.load(data_path)
+        def write_chunk(
+            chunk_number: int,
+            frames_written: int,
+            end_frame: int,
+            data_and_processing_metadata: dict[str, object],
+            agc_settings: dict[str, np.ndarray],
+            metadata_buffer: np.ndarray,
+        ) -> float:
+            """Append one reconstructed chunk to every output file; runs in the writer thread.
 
-                # The last chunk of the recording may be empty.
-                if len(frame_buffer) == 0:
-                    continue
-
-                if len(metadata_buffer) != len(frame_buffer):
-                    raise ValueError(f"Frame/metadata length mismatch: {data_path}")
-
-                # The metadata is either legacy shaped or modern shaped
-                # Legacy shape is timestamp, Again, DGain, Exposure
-                # Modern shape is timestamp, "cameraAgain", "AGCDgain", "cameraExposure", "AGCAgain", "AGCExposure"
-                analog_gain_idx: int
-                digital_gain_idx: int
-                exposure_idx: int
-
-                # First check to see if the metadata is properly shaped
-                assert metadata_buffer.shape[1] in (4, 6), f"Metadata buffer must have cols: (timestamp, Again, DGain, Exposure) or timestamp, cameraAgain, AGCDgain, cameraExposure, AGCAgain, AGCExposure"
-
-                # Check to see if the metadata buffer is of the old format
-                if(metadata_buffer.shape[1] == 4):
-                    analog_gain_idx = 1
-                    digital_gain_idx = 2
-                    exposure_idx = 3
-
-                # or the NEW format
-                else:
-                    # Add the timestamp column to the modern AGC column names so the
-                    # resulting indices match the complete metadata buffer.
-                    modern_metadata_columns: tuple[str, ...] = (
-                        "timestamp",
-                        *world_util.WORLD_AGC_METADATA_COLS,
-                    )
-                    analog_gain_idx = modern_metadata_columns.index("cameraAgain")
-                    digital_gain_idx = modern_metadata_columns.index("AGCDgain")
-                    exposure_idx = modern_metadata_columns.index("cameraExposure")
-
-                # Repackage the AGC settings specifically into the shape required for the pipeline
-                agc_settings: dict[str, np.ndarray] = {
-                    "Again": metadata_buffer[:, analog_gain_idx],
-                    "Dgain": metadata_buffer[:, digital_gain_idx],
-                    "exposure": metadata_buffer[:, exposure_idx],
-                }
-
-                assert frame_buffer.ndim == 3, (
-                    f"Raw Bayer frames must have shape (N, height, width); got {frame_buffer.shape}."
-                )
-
-                # Pass the aligned gaze rows with this frame buffer so the opponent maps
-                # are centered on the corresponding gaze position for each world frame.
-                frame_slice: slice = slice(frames_written, frames_written + len(frame_buffer))
-                chunk_gaze: np.ndarray = gaze[frame_slice]
-                
-                data_and_processing_metadata: dict[str, object] = world_util.world_transformation_pipeline(
-                    frame_buffer, agc_settings, chunk_gaze, age, n_workers=n_workers, demosaic_pool=demosaic_pool,
-                    torsion_deg=torsion[frame_slice],
-                )
-                
-                transformed_data: np.ndarray = data_and_processing_metadata["data"]
-                
-                # If the shapes are not matching anymore, that means something has gone wayyy out of wack
-                if len(transformed_data) != len(frame_buffer):
-                    raise ValueError("Transformation must return one output per input frame")
-
+            Only frames and cone weights differ between outputs; the other
+            per-frame values are shared. Returns the time taken in seconds.
+            """
+            start: float = time.perf_counter()
+            for processed_file, data_group, metadata_group, agc_group, view in zip(
+                processed_files, data_groups, metadata_groups, agc_groups, data_and_processing_metadata["views"],
+            ):
+                transformed_data: np.ndarray = view["data"]
                 # Save calibration/settings from the first processed chunk only because it's the
                 # same for all processed chunks
                 # Exclude AGC here because its per-frame values are appended separately.
@@ -436,7 +575,6 @@ def _process_raw_world_helper(
 
                 # Append this data buffer
                 data_dataset: h5py.Dataset = data_group["frames"]
-                end_frame: int = frames_written + len(transformed_data)
 
                 # Reset the dataset to accomodate the new frames we are going to put in
                 data_dataset.resize(end_frame, axis=0)
@@ -448,10 +586,10 @@ def _process_raw_world_helper(
                 if "coneWeights" not in data_group:
                     data_group.create_dataset("coneWeights", shape=(0, 3), maxshape=(None, 3),
                                               chunks=True, dtype=np.float64)
-                
+
                 weights_dataset: h5py.Dataset = data_group["coneWeights"]
                 weights_dataset.resize(end_frame, axis=0)
-                weights_dataset[frames_written:end_frame] = data_and_processing_metadata["cone_weights"]
+                weights_dataset[frames_written:end_frame] = view["cone_weights"]
 
                 # Save full-frame camera illuminance alongside the same frame timestamps.
                 if "sceneIlluminance" not in data_group:
@@ -460,7 +598,7 @@ def _process_raw_world_helper(
                         chunks=True, dtype=np.float64,
                         compression="gzip", compression_opts=4, shuffle=True,
                     ).attrs["units"] = "lux"
-                
+
                 illuminance_dataset: h5py.Dataset = data_group["sceneIlluminance"]
                 illuminance_dataset.resize(end_frame, axis=0)
                 illuminance_dataset[frames_written:end_frame] = data_and_processing_metadata["scene_illuminance"]
@@ -510,39 +648,158 @@ def _process_raw_world_helper(
                     dataset.resize(end_frame, axis=0)
                     dataset[frames_written:end_frame] = values
 
-                # Update the number of frames written
-                frames_written = end_frame
-
-                # Flush HDF5 buffers to the file without closing it; the OS may still cache writes.
+            # Flush HDF5 buffers to the files without closing them; the OS may still cache writes.
+            for processed_file in processed_files:
                 processed_file.flush()
+            return time.perf_counter() - start
 
-                # Drop every reference to this large result before processing the next buffer.
-                del transformed_data, data_and_processing_metadata, frame_buffer, metadata_buffer, agc_settings
+        # Keep track of how many frames we have written
+        frames_written: int = 0
+
+        # Executors are entered after the files, so on exit (normal or not) the
+        # pending write and read finish before the files close.
+        reader: ThreadPoolExecutor = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="world-read"))
+        writer: ThreadPoolExecutor = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="world-write"))
+        demosaic_pool = stack.enter_context(world_util.demosaic_worker_pool(n_workers=demosaic_n_workers))
+
+        # Start reading the first chunk; each iteration starts reading the next.
+        next_read: Future | None = reader.submit(load_chunk, files[0]) if files else None
+        pending_write: tuple[int, Future] | None = None
+        world_start: float = time.perf_counter()
+
+        for chunk_number in chunk_iterator:
+            # Take this chunk from the reader and start reading the next one.
+            wait_start: float = time.perf_counter()
+            metadata_buffer, frame_buffer, read_s = next_read.result()
+            read_wait_s: float = time.perf_counter() - wait_start
+            next_read = reader.submit(load_chunk, files[chunk_number + 1]) if chunk_number + 1 < len(files) else None
+            data_path: str | Path = files[chunk_number][1]
+
+            # The last chunk of the recording may be empty.
+            if len(frame_buffer) == 0:
+                continue
+
+            if len(metadata_buffer) != len(frame_buffer):
+                raise ValueError(f"Frame/metadata length mismatch: {data_path}")
+
+            # The metadata is either legacy shaped or modern shaped
+            # Legacy shape is timestamp, Again, DGain, Exposure
+            # Modern shape is timestamp, "cameraAgain", "AGCDgain", "cameraExposure", "AGCAgain", "AGCExposure"
+            analog_gain_idx: int
+            digital_gain_idx: int
+            exposure_idx: int
+
+            # First check to see if the metadata is properly shaped
+            assert metadata_buffer.shape[1] in (4, 6), f"Metadata buffer must have cols: (timestamp, Again, DGain, Exposure) or timestamp, cameraAgain, AGCDgain, cameraExposure, AGCAgain, AGCExposure"
+
+            # Check to see if the metadata buffer is of the old format
+            if(metadata_buffer.shape[1] == 4):
+                analog_gain_idx = 1
+                digital_gain_idx = 2
+                exposure_idx = 3
+
+            # or the NEW format
+            else:
+                # Add the timestamp column to the modern AGC column names so the
+                # resulting indices match the complete metadata buffer.
+                modern_metadata_columns: tuple[str, ...] = (
+                    "timestamp",
+                    *world_util.WORLD_AGC_METADATA_COLS,
+                )
+                analog_gain_idx = modern_metadata_columns.index("cameraAgain")
+                digital_gain_idx = modern_metadata_columns.index("AGCDgain")
+                exposure_idx = modern_metadata_columns.index("cameraExposure")
+
+            # Repackage the AGC settings specifically into the shape required for the pipeline
+            agc_settings: dict[str, np.ndarray] = {
+                "Again": metadata_buffer[:, analog_gain_idx],
+                "Dgain": metadata_buffer[:, digital_gain_idx],
+                "exposure": metadata_buffer[:, exposure_idx],
+            }
+
+            assert frame_buffer.ndim == 3, (
+                f"Raw Bayer frames must have shape (N, height, width); got {frame_buffer.shape}."
+            )
+
+            # Pass the aligned gaze rows with this frame buffer so the opponent maps
+            # are centered on the corresponding gaze position for each world frame.
+            frame_slice: slice = slice(frames_written, frames_written + len(frame_buffer))
+
+            # Reconstruct this chunk once and foveate it once per output file.
+            compute_start: float = time.perf_counter()
+            data_and_processing_metadata: dict[str, object] = world_util.world_transformation_pipeline(
+                frame_buffer, agc_settings, gazes[0][frame_slice], age, n_workers=n_workers, demosaic_pool=demosaic_pool,
+                torsion_deg=torsions[0][frame_slice],
+                views=[(gaze[frame_slice], torsion[frame_slice]) for gaze, torsion in zip(gazes, torsions)],
+            )
+            compute_s: float = time.perf_counter() - compute_start
+
+            # If the shapes are not matching anymore, that means something has gone wayyy out of wack
+            for view in data_and_processing_metadata["views"]:
+                if len(view["data"]) != len(frame_buffer):
+                    raise ValueError("Transformation must return one output per input frame")
+            end_frame: int = frames_written + len(frame_buffer)
+
+            # Let the previous chunk's write finish before queuing this one, so
+            # writes stay in chunk order and at most one result waits in memory.
+            write_wait_s: float = 0.0
+            if pending_write is not None:
+                wait_start = time.perf_counter()
+                previous_chunk, previous_write = pending_write
+                previous_write_s: float = previous_write.result()
+                write_wait_s = time.perf_counter() - wait_start
+                log(f"world chunk {previous_chunk}: write {previous_write_s:.1f} s")
+            pending_write = (chunk_number, writer.submit(
+                write_chunk, chunk_number, frames_written, end_frame,
+                data_and_processing_metadata, agc_settings, metadata_buffer,
+            ))
+
+            n_frames: int = len(frame_buffer)
+            log(
+                f"world chunk {chunk_number}: {n_frames} frames; read {read_s:.1f} s "
+                f"(waited {read_wait_s:.1f} s); compute {compute_s:.1f} s "
+                f"({1000 * compute_s / n_frames:.0f} ms/frame); waited {write_wait_s:.1f} s for previous write"
+            )
+
+            # Update the number of frames written
+            frames_written = end_frame
+
+            # Drop this thread's references to the large result; the writer holds its own.
+            del view, data_and_processing_metadata, frame_buffer, metadata_buffer, agc_settings
+
+        # Finish the last write before checking the outputs.
+        if pending_write is not None:
+            previous_chunk, previous_write = pending_write
+            log(f"world chunk {previous_chunk}: write {previous_write.result():.1f} s")
+        log(f"world reconstruction: {frames_written} frames in {time.perf_counter() - world_start:.0f} s")
 
         # Ensure that frames were written.
         if frames_written == 0:
             raise ValueError("No nonempty world chunks selected; no transformed data written")
 
-        # Check that each expected group exists in the output file.
-        for group_name in ("GKA/worldProcessed", "metadata/GKA/worldProcessed", "metadata/GKA/worldProcessed/agcSettings"):
-            assert isinstance(processed_file.get(group_name), h5py.Group), f"Expected an HDF5 group at /{group_name}."
-
         # Assert that we wrote the total number of target frames to the hdf5
         assert frames_written == total_frames, f"Wrote {frames_written} of {total_frames} world frames."
 
-        # Use the same frames we matched to gaze, skipping the blank frames in the intermediate video.
-        for name in ("commonTUncorrected", "commonTCorrected"):
-            data_group.create_dataset(name, data=world_times[name][real_frames])
+        for processed_file, data_group, metadata_group, agc_group in zip(
+            processed_files, data_groups, metadata_groups, agc_groups,
+        ):
+            # Check that each expected group exists in the output file.
+            for group_name in ("GKA/worldProcessed", "metadata/GKA/worldProcessed", "metadata/GKA/worldProcessed/agcSettings"):
+                assert isinstance(processed_file.get(group_name), h5py.Group), f"Expected an HDF5 group at /{group_name}."
 
-        # Ensure all of the data that uses this number have the correct number of values too
-        for name in ("frames", "averageFrames", "coneWeights", "sceneIlluminance", "nFloor", "nCeiling",
-                     "commonTUncorrected", "commonTCorrected"):
-            assert len(data_group[name]) == total_frames, f"Expected {total_frames} rows in {data_group.name}/{name}."
-        for name in ("analogGain", "digitalGain", "exposure", "timestamps"):
-            assert agc_group[name].shape == (total_frames,), f"Expected {total_frames} values in {agc_group.name}/{name}."
+            # Use the same frames we matched to gaze, skipping the blank frames in the intermediate video.
+            for name in ("commonTUncorrected", "commonTCorrected"):
+                data_group.create_dataset(name, data=world_times[name][real_frames])
 
-        # Check the FPS saved with the first chunk.
-        assert metadata_group["fps"][()] == world_fps, "Saved world FPS differs from the recording FPS."
+            # Ensure all of the data that uses this number have the correct number of values too
+            for name in ("frames", "averageFrames", "coneWeights", "sceneIlluminance", "nFloor", "nCeiling",
+                         "commonTUncorrected", "commonTCorrected"):
+                assert len(data_group[name]) == total_frames, f"Expected {total_frames} rows in {data_group.name}/{name}."
+            for name in ("analogGain", "digitalGain", "exposure", "timestamps"):
+                assert agc_group[name].shape == (total_frames,), f"Expected {total_frames} values in {agc_group.name}/{name}."
+
+            # Check the FPS saved with the first chunk.
+            assert metadata_group["fps"][()] == world_fps, "Saved world FPS differs from the recording FPS."
 
     return
 
@@ -1131,14 +1388,16 @@ def _align_gaze_to_raw_world_frames(
 def process_raw_recording(
     path_to_raw: str | Path,
     intermediate_filepath: str | Path,
-    processed_filepath: str | Path,
+    processed_filepath: str | Path | Sequence[str | Path],
     age: int,
     overwrite_existing: bool = False,
     verbose: bool = False,
     chunk_ranges: dict[Literal["W", "M"], tuple[int | None]] = {sensor_name: (0, None) for sensor_name in "WM"},
     n_workers: int = world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int = world_util.WORLD_DEMOSAIC_WORKERS,
-    median_gaze: bool = False,
+    median_gaze: bool | Sequence[bool] = False,
+    local_staging_dir: str | Path | None = DEFAULT_LOCAL_STAGING_DIR,
+    timing_log_dir: str | Path | None = DEFAULT_TIMING_LOG_DIR,
 ) -> None:
     """Process world-camera data first, then joint minispectrometer spectra.
 
@@ -1147,17 +1406,27 @@ def process_raw_recording(
             The configuration must be a dictionary with world FPS at
             ["sensors"]["W"]["sensor_mode"]["fps"]; it is passed to both processors.
         intermediate_filepath: Completed intermediate.hdf5. Source video groups are excluded from the copy.
-        processed_filepath: Full path to the processed HDF5 file.
+        processed_filepath: Full path to the processed HDF5 file, or a list of paths. With a
+            list, median_gaze gives one flag per path, and the world frames are reconstructed
+            once and foveated once per file (for example processed_foveated.hdf5 and
+            processed_median.hdf5 in one pass).
         overwrite_existing: Rebuild the recording even if the processed file is complete.
         verbose: Display chunk progress bars.
         chunk_ranges: W and M keys mapped to zero-based (start, stop) chunk ranges,
             stop exclusive. None means beginning/end. W must cover all chunks.
-        n_workers: World imputation workers, default WORLD_IMPUTATION_WORKERS (6).
+        n_workers: World imputation workers, default WORLD_IMPUTATION_WORKERS.
         demosaic_n_workers: Independent world demosaicing workers, default
             WORLD_DEMOSAIC_WORKERS (16). Set both counts to 1 for serial execution.
 
         age: Required participant age forwarded to world reconstruction.
-        median_gaze: Use the median aligned X and Y gaze coordinates for every world frame.
+        median_gaze: Use the median aligned X and Y gaze coordinates and the median
+            torsion for every world frame, or one such flag per processed file.
+        local_staging_dir: Local folder in which a temporary folder is made to build
+            the processed files. Each finished file is then copied once to its final
+            path and the local copy deleted (see copy_to_nas). Default: the Desktop.
+            None builds the files in place at their final paths.
+        timing_log_dir: Local folder for a per-recording timing log
+            (<subject>_<activity>_<recording>_<date>_<time>.log). None keeps no file.
 
     Returns:
         None. Writes world and MS data under GKA and their settings under metadata/GKA in the processed file.
@@ -1177,11 +1446,34 @@ def process_raw_recording(
         Selected world chunks must cover the requested MS windows. MS uses saved
         per-frame RGB averages when available. Script callers using worker
         processes need an if __name__ == "__main__" guard.
+        With local staging, the final paths are only checked (completed flag)
+        before processing and written once at the end by a plain file copy.
+        Local space of about PROCESSED_BYTES_PER_FRAME_ESTIMATE per frame and
+        file is checked before starting.
     """
 
-    processed_filepath = Path(processed_filepath)
-    if not overwrite_existing and _is_hdf5_complete(processed_filepath):
+    # Accept one processed file or several that share the same reconstruction.
+    if isinstance(processed_filepath, (str, Path)):
+        processed_filepaths: list[Path] = [Path(processed_filepath)]
+        median_flags: list[bool] = [bool(median_gaze)]
+    else:
+        processed_filepaths = [Path(path) for path in processed_filepath]
+        median_flags = (
+            [bool(median_gaze)] * len(processed_filepaths) if isinstance(median_gaze, (bool, np.bool_))
+            else [bool(flag) for flag in median_gaze]
+        )
+    if len(median_flags) != len(processed_filepaths) or not processed_filepaths:
+        raise ValueError("Give one median_gaze flag per processed file.")
+
+    # Only build the outputs that are missing or incomplete, unless asked to rebuild.
+    todo: list[int] = [
+        index for index, path in enumerate(processed_filepaths)
+        if overwrite_existing or not _is_hdf5_complete(path)
+    ]
+    if not todo:
         return
+    processed_filepaths = [processed_filepaths[index] for index in todo]
+    median_flags = [median_flags[index] for index in todo]
 
     # Ensure the raw recording is an existing, non-empty directory.
     assert (
@@ -1210,78 +1502,143 @@ def process_raw_recording(
     if not _is_hdf5_complete(intermediate_filepath):
         raise ValueError(f"Missing or incomplete intermediate file: {intermediate_filepath}")
     
-    if processed_filepath.exists() and processed_filepath.samefile(intermediate_filepath):
-        raise ValueError("The intermediate and processed files must be different.")
+    for path in processed_filepaths:
+        if path.exists() and path.samefile(intermediate_filepath):
+            raise ValueError("The intermediate and processed files must be different.")
+    if len(set(path.resolve() for path in processed_filepaths)) != len(processed_filepaths):
+        raise ValueError("The processed files must be different from each other.")
 
-    # Cleaned X and Y gaze coordinates in pixels for each recorded world frame.
-    gaze_xy_px: np.ndarray | None = None
-
-    # Ocular torsion in degrees from the same eye sample used for each frame's gaze.
-    torsion_deg: np.ndarray | None = None
-
-    # Start with the intermediate recording, excluding the three source videos.
-    processed_filepath.parent.mkdir(parents=True, exist_ok=True)
-    with h5py.File(processed_filepath, "w") as output:
-        output.attrs["completed"] = False
-
-        with h5py.File(intermediate_filepath, "r") as intermediate:
-            # Keep both timelines in memory so world processing can remove blank frames
-            # even though GKA/worldVideo will be absent from the processed file.
-            world_times: dict[str, np.ndarray] = {
-                name: intermediate["GKA/worldVideo"][name][:]
-                for name in ("commonTUncorrected", "commonTCorrected")
-            }
-            gaze_xy_px, torsion_deg = _align_gaze_to_raw_world_frames(path_to_raw, intermediate)
-
-            # For the median gaze video, use the same gaze position for every frame.
-            if median_gaze:
-                gaze_xy_px[:] = np.nanmedian(gaze_xy_px, axis=0)
-
-            # Exclude the intermediate videos from the processed file.
-            videos_to_skip: dict[str, set[str]] = {
-                "GKA": {"worldVideo"},
-                "Neon": {"sceneVideo", "eyeVideo"},
-            }
-
-            for group in intermediate:
-                # Copy metadata and egocentricMapper in full, including all their
-                # subgroups, because they contain no intermediate videos.
-                if group not in videos_to_skip:
-                    intermediate.copy(group, output)
-                    continue
-
-                # GKA and Neon contain intermediate videos. Copy their streams
-                # individually so we can skip just the video subgroups listed above.
-                source: h5py.Group = intermediate[group]
-                destination: h5py.Group = output.create_group(group)
-                for stream in source:
-                    if stream not in videos_to_skip[group]:
-                        source.copy(stream, destination)
-
-            # Share the corrected IMU timestamps with the alignment metadata.
-            del output["metadata/timestampAlignment/imuTimeS"]
-            output["metadata/timestampAlignment/imuTimeS"] = output["Neon/IMU/commonTCorrected"]
-
-    # Process the world data first
-    _process_raw_world_helper(
-        processed_filepath, recording_metadata,
-        files=files_by_sensor["W"],
-        age=age, gaze_xy_px=gaze_xy_px, torsion_deg=torsion_deg, world_times=world_times,
-        chunk_range=chunk_ranges["W"],
-        overwrite_existing=overwrite_existing, verbose=verbose,
-        n_workers=n_workers, demosaic_n_workers=demosaic_n_workers,
+    # Name the timing log after the recording folder, e.g. FLIC_0020_walkOutdoor_1.
+    label: str = "_".join(processed_filepaths[0].parts[-4:-1])
+    log_path: Path | None = (
+        None if timing_log_dir is None
+        else Path(timing_log_dir) / f"{label}_{datetime.now():%Y%m%d_%H%M%S}.log"
     )
 
-    _process_raw_ms_helper(
-        processed_filepath, recording_metadata,
-        ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
-        chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
-        verbose=verbose,
-    )
+    with ExitStack() as stack:
+        log: TimingLog = stack.enter_context(TimingLog(log_path, echo=verbose))
+        log(f"processing {label} on {describe_machine()}")
+        log(f"imputation workers {n_workers}, demosaic workers {demosaic_n_workers}")
+        log(f"raw chunks {path_to_raw}")
+        log(f"intermediate {intermediate_filepath}")
+        recording_start: float = time.perf_counter()
 
-    # Mark this processed file as completely finished
-    with h5py.File(processed_filepath, "r+") as output:
-        output.attrs["completed"] = True
+        # Build every output on the local disk, then send each to its final path in
+        # one copy (see copy_to_nas). Without a staging folder, build in place.
+        build_paths: list[Path]
+        if local_staging_dir is None:
+            build_paths = list(processed_filepaths)
+        else:
+            staging_dir: Path = Path(stack.enter_context(
+                TemporaryDirectory(dir=local_staging_dir, prefix="temp_FLIC_processing_")
+            ))
+            build_paths = [staging_dir / path.name for path in processed_filepaths]
+            n_real_frames: int = int(world_util.generate_real_dummy_frame_distribution(str(path_to_raw)).sum())
+            check_free_space(
+                staging_dir, len(build_paths) * n_real_frames * PROCESSED_BYTES_PER_FRAME_ESTIMATE,
+                "Building the processed files",
+            )
+            log(f"building locally in {staging_dir}")
+
+        # Cleaned X and Y gaze coordinates in pixels for each recorded world frame.
+        gaze_xy_px: np.ndarray | None = None
+
+        # Ocular torsion in degrees from the same eye sample used for each frame's gaze.
+        torsion_deg: np.ndarray | None = None
+
+        # Start each output with the intermediate recording, excluding the three source videos.
+        gaze_per_file: list[np.ndarray] = []
+        torsion_per_file: list[np.ndarray | None] = []
+        for processed_filepath, use_median in zip(build_paths, median_flags):
+            processed_filepath.parent.mkdir(parents=True, exist_ok=True)
+            with h5py.File(processed_filepath, "w") as output:
+                output.attrs["completed"] = False
+
+                with h5py.File(intermediate_filepath, "r") as intermediate:
+                    # Keep both timelines in memory so world processing can remove blank frames
+                    # even though GKA/worldVideo will be absent from the processed file.
+                    world_times: dict[str, np.ndarray] = {
+                        name: intermediate["GKA/worldVideo"][name][:]
+                        for name in ("commonTUncorrected", "commonTCorrected")
+                    }
+                    gaze_xy_px, torsion_deg = _align_gaze_to_raw_world_frames(path_to_raw, intermediate)
+
+                    # For the median gaze video, use the same gaze position and the same
+                    # torsion for every frame, so the eye holds one fixed orientation.
+                    if use_median:
+                        gaze_xy_px[:] = np.nanmedian(gaze_xy_px, axis=0)
+                        if torsion_deg is not None:
+                            torsion_deg = np.full_like(
+                                np.asarray(torsion_deg, dtype=float),
+                                np.nanmedian(torsion_deg),
+                            )
+                    gaze_per_file.append(gaze_xy_px)
+                    torsion_per_file.append(torsion_deg)
+
+                    # Exclude the intermediate videos from the processed file.
+                    videos_to_skip: dict[str, set[str]] = {
+                        "GKA": {"worldVideo"},
+                        "Neon": {"sceneVideo", "eyeVideo"},
+                    }
+
+                    for group in intermediate:
+                        # Copy metadata and egocentricMapper in full, including all their
+                        # subgroups, because they contain no intermediate videos.
+                        if group not in videos_to_skip:
+                            intermediate.copy(group, output)
+                            continue
+
+                        # GKA and Neon contain intermediate videos. Copy their streams
+                        # individually so we can skip just the video subgroups listed above.
+                        source: h5py.Group = intermediate[group]
+                        destination: h5py.Group = output.create_group(group)
+                        for stream in source:
+                            if stream not in videos_to_skip[group]:
+                                source.copy(stream, destination)
+
+                    # Share the corrected IMU timestamps with the alignment metadata.
+                    del output["metadata/timestampAlignment/imuTimeS"]
+                    output["metadata/timestampAlignment/imuTimeS"] = output["Neon/IMU/commonTCorrected"]
+
+        # Process the world data first: one reconstruction pass, one foveation per file.
+        _process_raw_world_helper(
+            build_paths, recording_metadata,
+            files=files_by_sensor["W"],
+            age=age, gaze_xy_px=gaze_per_file, torsion_deg=torsion_per_file, world_times=world_times,
+            chunk_range=chunk_ranges["W"],
+            overwrite_existing=overwrite_existing, verbose=verbose,
+            n_workers=n_workers, demosaic_n_workers=demosaic_n_workers,
+            timing_log=log,
+        )
+
+        for processed_filepath in build_paths:
+            _process_raw_ms_helper(
+                processed_filepath, recording_metadata,
+                ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
+                chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
+                verbose=verbose,
+            )
+
+            # Mark this processed file as completely finished
+            with h5py.File(processed_filepath, "r+") as output:
+                output.attrs["completed"] = True
+
+        # Send the finished files to their final paths. If one copy fails, keep the
+        # files not yet sent (copy_to_nas keeps the failed one) before the
+        # temporary folder is removed.
+        if local_staging_dir is not None:
+            for index, (build_path, final_path) in enumerate(zip(build_paths, processed_filepaths)):
+                try:
+                    copy_to_nas(build_path, final_path, log=log)
+                except OSError:
+                    for unsent_path, unsent_final in zip(build_paths[index + 1:], processed_filepaths[index + 1:]):
+                        rescue_path: Path = COPY_FAILED_DIR.joinpath(*unsent_final.parts[-4:])
+                        rescue_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(unsent_path, rescue_path)
+                        log(f"not sent; kept at {rescue_path}")
+                    raise
+
+        log(f"finished {label} in {(time.perf_counter() - recording_start) / 3600:.2f} h")
 
 
 def _plot_raw_world_helper(
