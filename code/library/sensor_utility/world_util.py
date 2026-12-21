@@ -1333,13 +1333,15 @@ def _local_bayer_triangles(
     in_band = band_mask[valid_points[:, 1], valid_points[:, 0]]
     band_sites = np.flatnonzero(in_band)
     band_points = valid_points[band_sites]
+    # The band's ragged edge can give Qhull a flat (zero-area) triangle, which
+    # the full triangulation never has; triangulate the whole channel instead.
     try:
         triangulation: Delaunay = Delaunay(band_points)
-    except QhullError:
+        local_vertices, local_weights = _bayer_triangle_weights(
+            band_points, triangulation.simplices, triangulation.equations, rows, cols,
+        )
+    except (QhullError, ZeroDivisionError):
         return None
-    local_vertices, local_weights = _bayer_triangle_weights(
-        band_points, triangulation.simplices, triangulation.equations, rows, cols,
-    )
 
     # Check each local triangle used by an affected pixel against the left-out sites.
     covered = local_vertices[affected, 0] >= 0
