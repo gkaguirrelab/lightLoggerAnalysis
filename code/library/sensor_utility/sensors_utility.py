@@ -1,5 +1,6 @@
 """Utilities that operate on complete light-logger recordings."""
 
+import multiprocessing
 import os
 import platform
 import re
@@ -7,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -368,6 +369,159 @@ def _write_hdf5_metadata(group: h5py.Group, values: dict[str, object]) -> None:
                 group.create_dataset(name, data=array)
 
 
+# Processed files held open by the world writer process, with the recording FPS.
+_WORLD_WRITER_STATE: dict[str, object] = {}
+
+
+def _world_writer_open(paths: list[str], world_fps: float) -> None:
+    """Open the processed files in the writer process (its pool initializer).
+
+    Args:
+        paths: The processed HDF5 files, already prepared by the main process.
+        world_fps: Recording FPS, saved with the first chunk's metadata.
+    """
+    _WORLD_WRITER_STATE["files"] = [h5py.File(path, "a") for path in paths]
+    _WORLD_WRITER_STATE["fps"] = world_fps
+
+
+def _world_writer_write(
+    chunk_number: int,
+    frames_written: int,
+    end_frame: int,
+    chunk: dict[str, object],
+) -> float:
+    """Append one reconstructed chunk to every processed file; runs in the writer process.
+
+    Args:
+        chunk_number: Zero-based world chunk number; chunk 0 also writes the metadata.
+        frames_written: First output row of this chunk.
+        end_frame: Output row just after this chunk.
+        chunk: ``views`` (one ``data``/``cone_weights`` dict per file),
+            ``metadata`` (chunk 0 only, else None), ``scene_illuminance``,
+            ``average_rgb``, ``n_floor``, ``n_ceiling`` and ``agc`` (the four
+            per-frame AGC arrays by dataset name).
+
+    Returns:
+        The time taken in seconds.
+
+    Notes:
+        Only frames and cone weights differ between outputs; the other
+        per-frame values are shared.
+    """
+    start: float = time.perf_counter()
+    world_fps: float = _WORLD_WRITER_STATE["fps"]
+    for processed_file, view in zip(_WORLD_WRITER_STATE["files"], chunk["views"]):
+        data_group: h5py.Group = processed_file["GKA/worldProcessed"]
+        metadata_group: h5py.Group = processed_file["metadata/GKA/worldProcessed"]
+        agc_group: h5py.Group = metadata_group["agcSettings"]
+        transformed_data: np.ndarray = view["data"]
+
+        # Save calibration/settings from the first processed chunk only because it's the
+        # same for all processed chunks. AGC is excluded; its per-frame values are appended below.
+        if chunk_number == 0:
+            processing_metadata: dict[str, object] = dict(chunk["metadata"])
+
+            # Add the FPS to the metadata that we will store
+            processing_metadata["fps"] = world_fps
+
+            # Write all the metadata to the HDF5
+            _write_hdf5_metadata(metadata_group, processing_metadata)
+
+        # If we have not yet created the frames dataset, create it now
+        # HDF5 compresses each storage chunk independently; shuffle improves
+        # compression of numeric arrays without changing their values.
+        if "frames" not in data_group:
+            data_group.create_dataset(
+                "frames", shape=(0, *transformed_data.shape[1:]),
+                maxshape=(None, *transformed_data.shape[1:]),
+                chunks=True, dtype=np.float16,
+                compression="gzip", compression_opts=4, shuffle=True,
+            )
+
+        # Append this data buffer
+        data_dataset: h5py.Dataset = data_group["frames"]
+
+        # Reset the dataset to accomodate the new frames we are going to put in
+        data_dataset.resize(end_frame, axis=0)
+
+        # Preserve fractional, signed radiance and NaNs outside camera coverage.
+        data_dataset[frames_written:end_frame] = transformed_data
+
+        # Scene balancing varies per frame, so save these weights alongside maps.
+        if "coneWeights" not in data_group:
+            data_group.create_dataset("coneWeights", shape=(0, 3), maxshape=(None, 3),
+                                      chunks=True, dtype=np.float64)
+
+        weights_dataset: h5py.Dataset = data_group["coneWeights"]
+        weights_dataset.resize(end_frame, axis=0)
+        weights_dataset[frames_written:end_frame] = view["cone_weights"]
+
+        # Save full-frame camera illuminance alongside the same frame timestamps.
+        if "sceneIlluminance" not in data_group:
+            data_group.create_dataset(
+                "sceneIlluminance", shape=(0,), maxshape=(None,),
+                chunks=True, dtype=np.float64,
+                compression="gzip", compression_opts=4, shuffle=True,
+            ).attrs["units"] = "lux"
+
+        illuminance_dataset: h5py.Dataset = data_group["sceneIlluminance"]
+        illuminance_dataset.resize(end_frame, axis=0)
+        illuminance_dataset[frames_written:end_frame] = chunk["scene_illuminance"]
+
+        # MS fitting still requires camera RGB radiance, not opponent channels.
+        mean_rgb: np.ndarray = chunk["average_rgb"]
+        if "averageFrames" not in data_group:
+            data_group.create_dataset(
+                "averageFrames", shape=(0, 3), maxshape=(None, 3),
+                chunks=True, dtype=mean_rgb.dtype,
+                compression="gzip", compression_opts=4, shuffle=True,
+            )
+        averages_dataset: h5py.Dataset = data_group["averageFrames"]
+        averages_dataset.resize(end_frame, axis=0)
+        averages_dataset[frames_written:end_frame] = mean_rgb
+
+        # Each row counts the linearized Bayer samples imputed in one frame.
+        name: str
+        key: str
+        counts_dataset: h5py.Dataset
+        for name, key in (("nFloor", "n_floor"), ("nCeiling", "n_ceiling")):
+            if name not in data_group:
+                counts_dataset = data_group.create_dataset(
+                    name, shape=(0, 3), maxshape=(None, 3), chunks=True,
+                    dtype=np.int64, compression="gzip", compression_opts=4, shuffle=True,
+                )
+                counts_dataset.attrs["columns"] = ["R", "G", "B"]
+            counts_dataset = data_group[name]
+            counts_dataset.resize(end_frame, axis=0)
+            counts_dataset[frames_written:end_frame] = chunk[key]
+
+        # Append this AGC buffer
+        for name, values in chunk["agc"].items():
+            # If this dataset does not already exist, create it
+            if name not in agc_group:
+                agc_group.create_dataset(
+                    name, shape=(0,), maxshape=(None,), chunks=True,
+                    dtype=values.dtype,
+                    compression="gzip", compression_opts=4, shuffle=True,
+                )
+
+            # Get this dataset, resize, and write to it
+            dataset: h5py.Dataset = agc_group[name]
+            dataset.resize(end_frame, axis=0)
+            dataset[frames_written:end_frame] = values
+
+    # Flush HDF5 buffers to the files without closing them; the OS may still cache writes.
+    for processed_file in _WORLD_WRITER_STATE["files"]:
+        processed_file.flush()
+    return time.perf_counter() - start
+
+
+def _world_writer_close() -> None:
+    """Close the processed files held by the writer process."""
+    for processed_file in _WORLD_WRITER_STATE.pop("files", []):
+        processed_file.close()
+
+
 def _process_raw_world_helper(
     processed_filepath: str | Path | Sequence[str | Path],
     recording_metadata: dict,
@@ -447,13 +601,14 @@ def _process_raw_world_helper(
 
     Notes:
         Rebuild only the processed world groups on retry. Each chunk is flushed after it is written.
-        Reading, computing and writing overlap: one background thread reads raw
-        chunk k+1 while chunk k is reconstructed, and another writes chunk k-1
-        to the output files meanwhile. Only the writer thread touches the
-        output files inside the chunk loop, and writes keep chunk order, so
-        the stored values are the same as with serial processing. The overlap
-        holds one extra chunk's results in memory (about 11 GB per output
-        file for 3,600 frames).
+        Reading, computing and writing overlap: a background thread reads raw
+        chunk k+1 while chunk k is reconstructed, and a separate writer process
+        writes chunk k-1 to the output files meanwhile. Only the writer process
+        has the output files open during the chunk loop, and writes keep chunk
+        order, so the stored values are the same as with serial processing.
+        Each chunk's results are copied to the writer, so the overlap holds
+        about two extra chunks' results in memory (about 11 GB per output file
+        for 3,600 frames, each).
         Script callers using worker processes need an if __name__ == "__main__"
         guard. Worker benchmarks are recorded in tmp/benchmark_imputation_workers.json
         and tmp/benchmark_demosaic_large_buffers.json.
@@ -535,156 +690,34 @@ def _process_raw_world_helper(
         frame_buffer: np.ndarray = np.load(data_path)
         return metadata_buffer, frame_buffer, time.perf_counter() - start
 
-    with ExitStack() as stack:
-        processed_files: list[h5py.File] = [
-            stack.enter_context(h5py.File(path, "a")) for path in processed_filepaths
-        ]
-        data_groups: list[h5py.Group] = []
-        metadata_groups: list[h5py.Group] = []
-        agc_groups: list[h5py.Group] = []
-        for processed_file in processed_files:
+    # Prepare the output files here, then close them: during the chunk loop
+    # only the writer process has them open.
+    for path in processed_filepaths:
+        with h5py.File(path, "a") as processed_file:
             processed_file.attrs["completed"] = False
 
             # Rebuild only the world data if a previous run was interrupted.
-            for path in ("W", "GKA/worldProcessed", "metadata/GKA/worldProcessed"):
-                if path in processed_file:
-                    del processed_file[path]
+            for group_path in ("W", "GKA/worldProcessed", "metadata/GKA/worldProcessed"):
+                if group_path in processed_file:
+                    del processed_file[group_path]
 
-            data_groups.append(processed_file.create_group("GKA/worldProcessed"))
-            metadata_groups.append(processed_file.create_group("metadata/GKA/worldProcessed"))
-            agc_groups.append(metadata_groups[-1].create_group("agcSettings"))
+            processed_file.create_group("GKA/worldProcessed")
+            processed_file.create_group("metadata/GKA/worldProcessed").create_group("agcSettings")
 
-        def write_chunk(
-            chunk_number: int,
-            frames_written: int,
-            end_frame: int,
-            data_and_processing_metadata: dict[str, object],
-            agc_settings: dict[str, np.ndarray],
-            metadata_buffer: np.ndarray,
-        ) -> float:
-            """Append one reconstructed chunk to every output file; runs in the writer thread.
-
-            Only frames and cone weights differ between outputs; the other
-            per-frame values are shared. Returns the time taken in seconds.
-            """
-            start: float = time.perf_counter()
-            for processed_file, data_group, metadata_group, agc_group, view in zip(
-                processed_files, data_groups, metadata_groups, agc_groups, data_and_processing_metadata["views"],
-            ):
-                transformed_data: np.ndarray = view["data"]
-                # Save calibration/settings from the first processed chunk only because it's the
-                # same for all processed chunks
-                # Exclude AGC here because its per-frame values are appended separately.
-                if chunk_number == 0:
-                    processing_metadata: dict[str, object] = {
-                        key: value for key, value in data_and_processing_metadata["metadata"].items()
-                        if key != "agc_settings"
-                    }
-
-                    # Add the FPS to the metadata that we will store
-                    processing_metadata["fps"] = world_fps
-
-                    # Write all the metadata to the HDF5
-                    _write_hdf5_metadata(metadata_group, processing_metadata)
-
-                # If we have not yet created the frames dataset, create it now
-                # HDF5 compresses each storage chunk independently; shuffle improves
-                # compression of numeric arrays without changing their values.
-                if "frames" not in data_group:
-                    data_group.create_dataset(
-                        "frames", shape=(0, *transformed_data.shape[1:]),
-                        maxshape=(None, *transformed_data.shape[1:]),
-                        chunks=True, dtype=np.float16,
-                        compression="gzip", compression_opts=4, shuffle=True,
-                    )
-
-                # Append this data buffer
-                data_dataset: h5py.Dataset = data_group["frames"]
-
-                # Reset the dataset to accomodate the new frames we are going to put in
-                data_dataset.resize(end_frame, axis=0)
-
-                # Preserve fractional, signed radiance and NaNs outside camera coverage.
-                data_dataset[frames_written:end_frame] = transformed_data
-
-                # Scene balancing varies per frame, so save these weights alongside maps.
-                if "coneWeights" not in data_group:
-                    data_group.create_dataset("coneWeights", shape=(0, 3), maxshape=(None, 3),
-                                              chunks=True, dtype=np.float64)
-
-                weights_dataset: h5py.Dataset = data_group["coneWeights"]
-                weights_dataset.resize(end_frame, axis=0)
-                weights_dataset[frames_written:end_frame] = view["cone_weights"]
-
-                # Save full-frame camera illuminance alongside the same frame timestamps.
-                if "sceneIlluminance" not in data_group:
-                    data_group.create_dataset(
-                        "sceneIlluminance", shape=(0,), maxshape=(None,),
-                        chunks=True, dtype=np.float64,
-                        compression="gzip", compression_opts=4, shuffle=True,
-                    ).attrs["units"] = "lux"
-
-                illuminance_dataset: h5py.Dataset = data_group["sceneIlluminance"]
-                illuminance_dataset.resize(end_frame, axis=0)
-                illuminance_dataset[frames_written:end_frame] = data_and_processing_metadata["scene_illuminance"]
-
-                # MS fitting still requires camera RGB radiance, not opponent channels.
-                mean_rgb: np.ndarray = data_and_processing_metadata["average_rgb"]
-                if "averageFrames" not in data_group:
-                    data_group.create_dataset(
-                        "averageFrames", shape=(0, 3), maxshape=(None, 3),
-                        chunks=True, dtype=mean_rgb.dtype,
-                        compression="gzip", compression_opts=4, shuffle=True,
-                    )
-                averages_dataset: h5py.Dataset = data_group["averageFrames"]
-                averages_dataset.resize(end_frame, axis=0)
-                averages_dataset[frames_written:end_frame] = mean_rgb
-
-                # Each row counts the linearized Bayer samples imputed in one frame.
-                name: str
-                key: str
-                counts_dataset: h5py.Dataset
-                for name, key in (("nFloor", "n_floor"), ("nCeiling", "n_ceiling")):
-                    if name not in data_group:
-                        counts_dataset = data_group.create_dataset(
-                            name, shape=(0, 3), maxshape=(None, 3), chunks=True,
-                            dtype=np.int64, compression="gzip", compression_opts=4, shuffle=True,
-                        )
-                        counts_dataset.attrs["columns"] = ["R", "G", "B"]
-                    counts_dataset = data_group[name]
-                    counts_dataset.resize(end_frame, axis=0)
-                    counts_dataset[frames_written:end_frame] = data_and_processing_metadata[key]
-
-                # Append this AGC buffer
-                for name, values in {
-                    "analogGain": agc_settings["Again"], "digitalGain": agc_settings["Dgain"],
-                    "exposure": agc_settings["exposure"], "timestamps": metadata_buffer[:, 0],
-                }.items():
-                    # If this dataset does not already exist, create it
-                    if name not in agc_group:
-                        agc_group.create_dataset(
-                            name, shape=(0,), maxshape=(None,), chunks=True,
-                            dtype=values.dtype,
-                            compression="gzip", compression_opts=4, shuffle=True,
-                        )
-
-                    # Get this dataset, resize, and write to it
-                    dataset: h5py.Dataset = agc_group[name]
-                    dataset.resize(end_frame, axis=0)
-                    dataset[frames_written:end_frame] = values
-
-            # Flush HDF5 buffers to the files without closing them; the OS may still cache writes.
-            for processed_file in processed_files:
-                processed_file.flush()
-            return time.perf_counter() - start
-
+    with ExitStack() as stack:
         # Keep track of how many frames we have written
         frames_written: int = 0
 
         # Executors are entered after the files, so on exit (normal or not) the
         # pending write and read finish before the files close.
         reader: ThreadPoolExecutor = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="world-read"))
-        writer: ThreadPoolExecutor = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="world-write"))
+        # Writes run in their own process: compressing and writing a chunk then
+        # takes no time from this process (and its interpreter lock), whatever
+        # the h5py version. The one process keeps the files open across chunks.
+        writer: ProcessPoolExecutor = stack.enter_context(ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+            initializer=_world_writer_open, initargs=([str(path) for path in processed_filepaths], world_fps),
+        ))
         demosaic_pool = stack.enter_context(world_util.demosaic_worker_pool(n_workers=demosaic_n_workers))
 
         # Start reading the first chunk; each iteration starts reading the next.
@@ -774,9 +807,26 @@ def _process_raw_world_helper(
                 previous_write_s: float = previous_write.result()
                 write_wait_s = time.perf_counter() - wait_start
                 log(f"world chunk {previous_chunk}: write {previous_write_s:.1f} s")
+            chunk_to_write: dict[str, object] = {
+                "views": [
+                    {"data": view["data"], "cone_weights": view["cone_weights"]}
+                    for view in data_and_processing_metadata["views"]
+                ],
+                "metadata": {
+                    key: value for key, value in data_and_processing_metadata["metadata"].items()
+                    if key != "agc_settings"
+                } if chunk_number == 0 else None,
+                "scene_illuminance": data_and_processing_metadata["scene_illuminance"],
+                "average_rgb": data_and_processing_metadata["average_rgb"],
+                "n_floor": data_and_processing_metadata["n_floor"],
+                "n_ceiling": data_and_processing_metadata["n_ceiling"],
+                "agc": {
+                    "analogGain": agc_settings["Again"], "digitalGain": agc_settings["Dgain"],
+                    "exposure": agc_settings["exposure"], "timestamps": metadata_buffer[:, 0],
+                },
+            }
             pending_write = (chunk_number, writer.submit(
-                write_chunk, chunk_number, frames_written, end_frame,
-                data_and_processing_metadata, agc_settings, metadata_buffer,
+                _world_writer_write, chunk_number, frames_written, end_frame, chunk_to_write,
             ))
 
             n_frames: int = len(frame_buffer)
@@ -790,12 +840,13 @@ def _process_raw_world_helper(
             frames_written = end_frame
 
             # Drop this thread's references to the large result; the writer holds its own.
-            del view, data_and_processing_metadata, frame_buffer, metadata_buffer, agc_settings
+            del view, chunk_to_write, data_and_processing_metadata, frame_buffer, metadata_buffer, agc_settings
 
         # Finish the last write before checking the outputs.
         if pending_write is not None:
             previous_chunk, previous_write = pending_write
             log(f"world chunk {previous_chunk}: write {previous_write.result():.1f} s")
+        writer.submit(_world_writer_close).result()
         log(f"world reconstruction: {frames_written} frames in {time.perf_counter() - world_start:.0f} s")
 
         # Ensure that frames were written.
@@ -805,9 +856,13 @@ def _process_raw_world_helper(
         # Assert that we wrote the total number of target frames to the hdf5
         assert frames_written == total_frames, f"Wrote {frames_written} of {total_frames} world frames."
 
-        for processed_file, data_group, metadata_group, agc_group in zip(
-            processed_files, data_groups, metadata_groups, agc_groups,
-        ):
+    # Reopen the files the writer has closed, to finish and check them.
+    for path in processed_filepaths:
+        with h5py.File(path, "a") as processed_file:
+            data_group: h5py.Group = processed_file["GKA/worldProcessed"]
+            metadata_group: h5py.Group = processed_file["metadata/GKA/worldProcessed"]
+            agc_group: h5py.Group = metadata_group["agcSettings"]
+
             # Check that each expected group exists in the output file.
             for group_name in ("GKA/worldProcessed", "metadata/GKA/worldProcessed", "metadata/GKA/worldProcessed/agcSettings"):
                 assert isinstance(processed_file.get(group_name), h5py.Group), f"Expected an HDF5 group at /{group_name}."
@@ -1324,6 +1379,48 @@ def _process_raw_ms_helper(
 
 
 
+def _copy_ms_results(
+    source_filepath: str | Path,
+    target_filepath: str | Path,
+    overwrite_existing: bool = False,
+) -> bool:
+    """Copy the processed MS groups from one processed file to another.
+
+    Args:
+        source_filepath: A processed file whose MS groups are finished.
+        target_filepath: A processed file with the same world reconstruction.
+        overwrite_existing: Replace the MS groups even if the target is complete.
+
+    Returns:
+        True if the groups were copied (or the target was already complete),
+        False if the target's world timestamps or RGB averages differ from the
+        source's, in which case nothing was changed.
+
+    Notes:
+        The MS fit reads only the world timestamps and RGB averages, so equal
+        inputs give the same results; HDF5 object copies keep every stored
+        value, attribute and storage setting.
+    """
+    if not overwrite_existing and _is_hdf5_complete(target_filepath):
+        return True
+
+    inputs: tuple[str, ...] = (
+        "metadata/GKA/worldProcessed/agcSettings/timestamps", "GKA/worldProcessed/averageFrames",
+    )
+    with h5py.File(source_filepath, "r") as source, h5py.File(target_filepath, "a") as target:
+        for path in inputs:
+            if path not in target or not np.array_equal(source[path][:], target[path][:], equal_nan=True):
+                return False
+
+        target.attrs["completed"] = False
+        for path in ("M", "GKA/MSProcessed", "metadata/GKA/MSProcessed"):
+            if path in target:
+                del target[path]
+        source.copy(source["GKA/MSProcessed"], target["GKA"], name="MSProcessed")
+        source.copy(source["metadata/GKA/MSProcessed"], target["metadata/GKA"], name="MSProcessed")
+    return True
+
+
 def _is_hdf5_complete(hdf5_path: str | Path) -> bool:
     """Return False if the file is missing or its root completed flag is unset."""
     if not os.path.isfile(hdf5_path):
@@ -1638,15 +1735,28 @@ def process_raw_recording(
             timing_log=log,
         )
 
-        for processed_filepath in build_paths:
-            _process_raw_ms_helper(
-                processed_filepath, recording_metadata,
-                ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
-                chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
-                verbose=verbose,
-            )
+        # The MS fit depends only on world timestamps and RGB averages, which
+        # are the same in every file: fit once, then copy the results.
+        ms_start: float = time.perf_counter()
+        _process_raw_ms_helper(
+            build_paths[0], recording_metadata,
+            ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
+            chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
+            verbose=verbose,
+        )
+        for processed_filepath in build_paths[1:]:
+            if not _copy_ms_results(build_paths[0], processed_filepath, overwrite_existing=overwrite_existing):
+                # The world inputs differ (not expected), so fit this file too.
+                _process_raw_ms_helper(
+                    processed_filepath, recording_metadata,
+                    ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
+                    chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
+                    verbose=verbose,
+                )
+        log(f"MS: {time.perf_counter() - ms_start:.0f} s")
 
-            # Mark this processed file as completely finished
+        # Mark each processed file as completely finished
+        for processed_filepath in build_paths:
             with h5py.File(processed_filepath, "r+") as output:
                 output.attrs["completed"] = True
 
