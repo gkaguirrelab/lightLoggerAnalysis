@@ -1196,6 +1196,67 @@ FOVEATION_BATCH_FRAMES: int = 64
 # Threads for foveation, which runs after imputation and can use every core.
 FOVEATION_THREADS: int = min(16, os.cpu_count() or 1)
 
+# Gaussian low-pass applied to the camera image before foveation, chosen by
+# selectAntiAliasSigma.m. Detail finer than the 0.5-degree output grid
+# otherwise aliases and flickers as gaze moves the sampling positions from
+# frame to frame. WORLD_ANTI_ALIAS_SIGMA_DEG is the standard deviation in
+# degrees (passing 0 to the functions below disables the filter);
+# WORLD_ANTI_ALIAS_DEG_PER_PIXEL is the camera pixel spacing at the image
+# centre used to convert it to pixels.
+_ANTI_ALIAS_SIGMA: np.ndarray = scipy.io.loadmat(
+    _DERIVED_CALIBRATION_DIR / "antiAliasSigma.mat", squeeze_me=True
+)["antiAliasSigma"]
+WORLD_ANTI_ALIAS_SIGMA_DEG: float = float(_ANTI_ALIAS_SIGMA["sigmaDeg"])
+WORLD_ANTI_ALIAS_DEG_PER_PIXEL: float = float(_ANTI_ALIAS_SIGMA["degPerPixel"])
+
+# Edge normalizers of the anti-alias filter for images without NaNs, keyed by
+# image shape and sigma in pixels.
+_ANTI_ALIAS_EDGE_WEIGHTS: dict[tuple, np.ndarray] = {}
+
+
+def anti_alias_filter(image: np.ndarray, sigma_px: float) -> np.ndarray:
+    """Gaussian low-pass of an image or frame buffer before resampling.
+
+    Args:
+        image: Shaped (rows, cols, channels) or (frames, rows, cols, channels).
+        sigma_px: Standard deviation in pixels; 0 returns ``image`` itself.
+
+    Returns:
+        A new float64 array of the same shape, unless sigma_px is 0.
+
+    Notes:
+        Separable Gaussian truncated at ceil(3 * sigma_px) pixels, applied
+        along rows and columns only. Edges and NaN pixels are handled by
+        normalized convolution: each output is the weighted mean of the finite
+        input pixels under the kernel, and NaN inputs stay NaN. This matches
+        antiAliasFilter.m (conv2 with "same") up to floating-point rounding.
+        SciPy's filters release the GIL, so frames can be filtered in threads.
+    """
+    if sigma_px == 0:
+        return image
+    radius: int = int(np.ceil(3 * sigma_px))
+    offsets: np.ndarray = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel: np.ndarray = np.exp(-offsets ** 2 / (2 * sigma_px ** 2))
+    kernel /= kernel.sum()
+
+    def blur(values: np.ndarray) -> np.ndarray:
+        """Filter columns, then rows, padding with zeros as conv2 "same" does."""
+        values = scipy.ndimage.correlate1d(values, kernel, axis=-3, mode="constant", cval=0.0)
+        return scipy.ndimage.correlate1d(values, kernel, axis=-2, mode="constant", cval=0.0)
+
+    image = np.asarray(image, dtype=np.float64)
+    finite: np.ndarray = np.isfinite(image)
+    if finite.all():
+        key: tuple = (image.shape[-3:-1], float(sigma_px))
+        weights: np.ndarray | None = _ANTI_ALIAS_EDGE_WEIGHTS.get(key)
+        if weights is None:
+            weights = blur(np.ones((*image.shape[-3:-1], 1)))
+            _ANTI_ALIAS_EDGE_WEIGHTS[key] = weights
+        return blur(image) / weights
+    filtered: np.ndarray = blur(np.where(finite, image, 0.0)) / blur(finite.astype(np.float64))
+    filtered[~finite] = np.nan
+    return filtered
+
 # Triangle weights of each complete Bayer channel lattice, keyed by geometry.
 _FULL_LATTICE_TRIANGLES: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 
@@ -4887,6 +4948,7 @@ def compute_foveated_opponent_map(
     elevation: np.ndarray | None = None,
     torsion_deg: float | np.ndarray = 0.0,
     n_threads: int | None = None,
+    anti_alias_sigma_deg: float = WORLD_ANTI_ALIAS_SIGMA_DEG,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project RGB radiance into gaze-centered Ach, RG, and BY channels.
 
@@ -4917,6 +4979,13 @@ def compute_foveated_opponent_map(
         n_threads (int | None):
             Threads that process frames in parallel; None uses
             FOVEATION_THREADS. The output does not depend on it.
+
+        anti_alias_sigma_deg (float):
+            Standard deviation in degrees of the Gaussian low-pass applied to
+            each camera frame before resampling (anti_alias_filter), converted
+            to pixels with WORLD_ANTI_ALIAS_DEG_PER_PIXEL. Defaults to
+            WORLD_ANTI_ALIAS_SIGMA_DEG from derived/antiAliasSigma.mat; 0
+            leaves frames unfiltered. The input array is not modified.
 
     Returns:
         Opponent maps and effective LMS weights. Single-frame maps have shape
@@ -5133,9 +5202,12 @@ def compute_foveated_opponent_map(
         and (shared_fixation or bool(np.all(gaze == gaze[0])))
         and bool(np.all(torsion == torsion[0]))
     )
+    # Low-pass each frame (in the worker threads) to the output grid's resolution.
+    sigma_px: float = float(anti_alias_sigma_deg) / WORLD_ANTI_ALIAS_DEG_PER_PIXEL
+
     def do_block(start: int) -> None:
         """Interpolate one batch of frames that share their sampling positions."""
-        block: np.ndarray = frames[start:start + FOVEATION_BATCH_FRAMES]
+        block: np.ndarray = anti_alias_filter(frames[start:start + FOVEATION_BATCH_FRAMES], sigma_px)
         n_block: int = len(block)
         values: np.ndarray = block.reshape(n_block, -1, 3).transpose(1, 0, 2).reshape(-1, n_block * 3)
         rgb_block: np.ndarray = LinearNDInterpolator(triangulation, values)(shared_query[0], shared_query[1])
@@ -5146,7 +5218,8 @@ def compute_foveated_opponent_map(
     def do_frame(index: int) -> None:
         """Interpolate one frame at its own sampling positions."""
         query_az, query_el = query_angles(index)
-        finish_frame(index, LinearNDInterpolator(triangulation, frames[index].reshape(-1, 3))(query_az, query_el))
+        frame: np.ndarray = anti_alias_filter(frames[index], sigma_px)
+        finish_frame(index, LinearNDInterpolator(triangulation, frame.reshape(-1, 3))(query_az, query_el))
 
     # Frames are independent and each writes only its own output rows. SciPy's
     # interpolation and most NumPy work release the GIL, so threads run in parallel.
@@ -5293,6 +5366,7 @@ def world_transformation_pipeline(
     bayer_pattern: str = "BGGR",
     torsion_deg: float | np.ndarray = 0.0,
     views: list[tuple[np.ndarray | None, float | np.ndarray]] | None = None,
+    anti_alias_sigma_deg: float = WORLD_ANTI_ALIAS_SIGMA_DEG,
 ) -> dict[str, np.ndarray | dict[str, object]]:
     """Reconstruct RGB radiance and return foveated opponent cone radiance.
 
@@ -5318,6 +5392,13 @@ def world_transformation_pipeline(
             per pair. This lets one pass produce, for example, both the
             measured-gaze and the median-gaze maps. None uses the single view
             (gaze_xy_px, torsion_deg).
+
+        anti_alias_sigma_deg (float):
+            Standard deviation in degrees of the Gaussian low-pass applied to
+            the demosaiced frames before foveation; default
+            WORLD_ANTI_ALIAS_SIGMA_DEG from derived/antiAliasSigma.mat (0
+            disables it). Scene illuminance and
+            average RGB use the unfiltered frames. Recorded in the metadata.
 
         age (int | None):
             Reserved for later processing; unused here.
@@ -5537,7 +5618,7 @@ def world_transformation_pipeline(
     for view_gaze, view_torsion in views:
         view_opponent, view_weights = compute_foveated_opponent_map(
             demosaiced, view_gaze, torsion_deg=view_torsion, balance_neutral=balance_neutral,
-            azimuth=azimuth, elevation=elevation,
+            azimuth=azimuth, elevation=elevation, anti_alias_sigma_deg=anti_alias_sigma_deg,
         )
         view_results.append({"data": view_opponent, "cone_weights": view_weights})
     opponent: np.ndarray = view_results[0]["data"]
@@ -5590,6 +5671,8 @@ def world_transformation_pipeline(
             "angle_units": "degrees",
             "gaze_coordinates": "one-based camera pixels (X,Y)",
             "balance_neutral": balance_neutral,
+            "anti_alias_sigma_deg": float(anti_alias_sigma_deg),
+            "anti_alias_deg_per_pixel": WORLD_ANTI_ALIAS_DEG_PER_PIXEL,
             "rgb2lmsMatrix": np.asarray(photoreceptor_calibration["rgb2lmsMatrix"], dtype=np.float64),
             "rgb2lumVector": np.asarray(photoreceptor_calibration["rgb2lumVector"], dtype=np.float64).reshape(3),
         }

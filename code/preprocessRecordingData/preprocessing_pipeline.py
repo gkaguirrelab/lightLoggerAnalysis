@@ -96,6 +96,7 @@ def process_subjects(
     data_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
     n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
+    anti_alias_sigma_deg: float=world_util.WORLD_ANTI_ALIAS_SIGMA_DEG,
 ) -> None:
     """Run the notebook's processing stages through world/MS transformation.
 
@@ -126,6 +127,8 @@ def process_subjects(
             and both processed files, grouped by subject, activity and recording.
         n_workers: Number of workers for world-frame imputation.
         demosaic_n_workers: Number of workers for world-frame demosaicing.
+        anti_alias_sigma_deg: Gaussian low-pass (degrees) applied to the camera
+            frames before foveation; 0 disables it.
 
     Returns:
         None.
@@ -336,6 +339,7 @@ def process_subjects(
                         verbose=verbose,
                         n_workers=n_workers,
                         demosaic_n_workers=demosaic_n_workers,
+                        anti_alias_sigma_deg=anti_alias_sigma_deg,
                         local_intermediate_dir=processing_dir,
                     )
                 except Exception as error:
@@ -360,6 +364,7 @@ def process_activities(
     data_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
     n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
+    anti_alias_sigma_deg: float=world_util.WORLD_ANTI_ALIAS_SIGMA_DEG,
 ) -> None:
     """Run the notebook's processing stages through world/MS transformation.
 
@@ -390,6 +395,8 @@ def process_activities(
             and both processed files, grouped by subject, activity and recording.
         n_workers: Number of workers for world-frame imputation.
         demosaic_n_workers: Number of workers for world-frame demosaicing.
+        anti_alias_sigma_deg: Gaussian low-pass (degrees) applied to the camera
+            frames before foveation; 0 disables it.
 
     Returns:
         None.
@@ -600,6 +607,7 @@ def process_activities(
                         verbose=verbose,
                         n_workers=n_workers,
                         demosaic_n_workers=demosaic_n_workers,
+                        anti_alias_sigma_deg=anti_alias_sigma_deg,
                         local_intermediate_dir=processing_dir,
                     )
                 except Exception as error:
@@ -2648,6 +2656,7 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                                 verbose: bool=False,
                                 n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
                                 demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
+                                anti_alias_sigma_deg: float=world_util.WORLD_ANTI_ALIAS_SIGMA_DEG,
                                 local_intermediate_dir: str | None=None,
                                 local_staging_dir: str | pathlib.Path | None=sensors_utility.DEFAULT_LOCAL_STAGING_DIR,
                                ) -> None:
@@ -2665,6 +2674,8 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
     instead of the one on the NAS. None always reads the NAS copy.
     local_staging_dir: Where the processed files are built before one copy each
     to data_dir; see sensors_utility.process_raw_recording. None builds in place.
+    anti_alias_sigma_deg: Gaussian low-pass (degrees) applied to the camera
+    frames before foveation; 0 disables it. See world_util.anti_alias_filter.
     """
 
     subjects_and_activities_to_process = _get_desired_subjects_and_activities(
@@ -2785,6 +2796,7 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                     verbose=verbose,
                     n_workers=n_workers,
                     demosaic_n_workers=demosaic_n_workers,
+                    anti_alias_sigma_deg=anti_alias_sigma_deg,
                     local_staging_dir=local_staging_dir,
                 )
 

@@ -81,3 +81,28 @@ of the 11 walking attempts each subject contributed to the estimates.
 
 Rerun section 8 from the saved attempt CSV to regenerate the file without
 processing the videos.
+
+## `antiAliasSigma.mat`
+
+The output of
+[`selectAntiAliasSigma.m`](../code/defineWorldCameraCalibration/definePipelineParameters/selectAntiAliasSigma.m).
+The struct `antiAliasSigma` gives the Gaussian low-pass applied to the
+demosaiced world-camera image before foveation, so that detail finer than the
+foveated output grid does not alias and flicker as gaze moves the sampling
+positions from frame to frame. Its fields are:
+
+- `sigmaDeg`: the standard deviation in degrees of visual angle;
+- `degPerPixel` and `sigmaPx`: the camera pixel spacing at the image centre
+  (measured from `cameraToVisualAngles.mat`) and σ in pixels;
+- `outputGridSpacingDeg`, `nyquistFrequencyCpd` and `nyquistTransfer`: σ is
+  set so that the filter passes `nyquistTransfer` of contrast at the output
+  grid's Nyquist frequency (default 10% for the 0.5° grid, giving σ ≈ 0.342°);
+- `transferFrequencyCpd` and `transfer`: contrast passed at 0.25–2.5
+  cycles/deg;
+- `method` and `dateCreated`.
+
+`computeFoveatedOpponentMap.m` (`antiAliasSigmaDeg`, `degPerPixel`) and
+`world_util.py` (`WORLD_ANTI_ALIAS_SIGMA_DEG`, `WORLD_ANTI_ALIAS_DEG_PER_PIXEL`)
+load it; passing a σ of 0 disables the filter. The value used is recorded in
+each processed file under `metadata/GKA/worldProcessed/antiAliasSigmaDeg`.
+Regenerate it if the output grid changes.
