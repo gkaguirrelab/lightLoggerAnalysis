@@ -144,7 +144,9 @@ def process_subjects(
         step reads the local copy of intermediate.hdf5 when this run built it.
         A failed copy leaves the finished file in
         sensors_utility.COPY_FAILED_DIR. Timing logs go to
-        sensors_utility.DEFAULT_TIMING_LOG_DIR.
+        sensors_utility.DEFAULT_TIMING_LOG_DIR, and each finished log is also
+        written once beside the recording's files (intermediate_<date>_<time>.log,
+        processed_<date>_<time>.log).
 
     World-video settings match the notebook (digital gain and missing-frame
     filling enabled; calibration corrections and debayering disabled). The
@@ -1784,7 +1786,8 @@ def generate_intermediate_hdf5(processing_dir: str,
             Files on the NAS cannot be edited or renamed once they arrive, and
             roll alignment reads most frames back, so staging is the default.
         timing_log_dir: Local folder for a timing log (intermediate_<date>_<time>.log).
-            None keeps no file.
+            Each recording's part of it is also written, once finished, beside its
+            intermediate.hdf5 under the same name. None keeps no file.
 
     Returns:
         None. Writes the following layout for each recording. Braces list
@@ -2044,6 +2047,7 @@ def _generate_intermediate_hdf5_files(
                     sensors_utility.check_free_space(
                         recording_path, video_bytes // 2 + 10 * 10**9, "Building intermediate.hdf5",
                     )
+                recording_log_start: int = log.mark()
                 log(f"{subject_label}/{activity_name}/{recording_number}: building {build_path}")
                 build_start: float = time.perf_counter()
 
@@ -2339,6 +2343,14 @@ def _generate_intermediate_hdf5_files(
                 # name. Keep the local copy: the transformation step reads it from there.
                 if stage_locally:
                     sensors_utility.copy_to_nas(build_path, hdf5_output_path, keep_local=True, log=log)
+
+                # Place this recording's part of the log beside its intermediate file,
+                # after the machine description that opens the log.
+                if log.path is not None:
+                    log.save_copy(
+                        hdf5_output_path.parent / f"intermediate_{log.path.stem.removeprefix('intermediate_')}.log",
+                        start=recording_log_start, header_lines=1,
+                    )
 
                 # Remove staged inputs only after the completed HDF5 file has closed.
                 for directory in (eye_data_data_dir, mapper_data_dir, video_data_dir):

@@ -1,5 +1,6 @@
 """Utility functions and constants for the world camera sensor."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from importlib import metadata
@@ -32,6 +33,7 @@ import dill
 import pandas as pd
 from numba import njit, prange
 import scipy.io
+import scipy.ndimage
 from scipy.interpolate import RegularGridInterpolator, LinearNDInterpolator
 from scipy.spatial import Delaunay, QhullError, cKDTree
 from scipy.special import ndtr
@@ -1117,6 +1119,33 @@ def _bayer_interpolation_weights(points: np.ndarray, image_shape: tuple[int, int
         vertices = np.full((rows * cols, 3), -1, dtype=np.int32)
         weights = np.zeros((rows * cols, 3))
 
+    return _bayer_weights_matrix(points, vertices, weights, image_shape)
+
+
+def _bayer_weights_matrix(
+    points: np.ndarray,
+    vertices: np.ndarray,
+    weights: np.ndarray,
+    image_shape: tuple[int, int],
+) -> csr_matrix:
+    """Assemble triangle weights, with nearest-sample extrapolation, into a sparse map.
+
+    Args:
+        points (np.ndarray):
+            Zero-based (column, row) sample sites, shaped (samples, 2).
+        vertices (np.ndarray):
+            Three sample indices per image pixel, shaped (rows * cols, 3); -1
+            marks a pixel outside the triangulation.
+        weights (np.ndarray):
+            Matching barycentric weights, shaped (rows * cols, 3).
+        image_shape (tuple[int, int]):
+            The ``(rows, cols)`` output grid.
+
+    Returns:
+        A (rows * cols, samples) matrix mapping sample values to the grid.
+    """
+
+    rows, cols = image_shape
     inside: np.ndarray = np.flatnonzero(vertices[:, 0] >= 0)
     outside: np.ndarray = np.flatnonzero(vertices[:, 0] < 0)
 
@@ -1161,6 +1190,230 @@ def _bayer_interpolation_weights(points: np.ndarray, image_shape: tuple[int, int
     )
 
 
+# Frames interpolated per call when a foveation view is the same in every frame.
+FOVEATION_BATCH_FRAMES: int = 64
+
+# Threads for foveation, which runs after imputation and can use every core.
+FOVEATION_THREADS: int = min(16, os.cpu_count() or 1)
+
+# Triangle weights of each complete Bayer channel lattice, keyed by geometry.
+_FULL_LATTICE_TRIANGLES: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+
+# Pixels within this Chebyshev distance of a missing site may change triangle.
+# Every cell of a complete Bayer lattice fits in a 2-pixel square, so 2 would
+# suffice; 3 leaves a step in hand.
+_LOCAL_AFFECTED_RADIUS: int = 3
+
+# Valid sites this far beyond the affected pixels join the local triangulation.
+# A wider band only makes a fallback to full triangulation rarer; each local
+# triangle is checked either way. 2 was fastest on FLIC_0020 walkOutdoor.
+_LOCAL_TRIANGULATION_MARGIN: int = 2
+
+# Above this fraction of missing sites, triangulate the whole channel.
+_LOCAL_MAX_MISSING_FRACTION: float = 0.5
+
+
+def _full_lattice_triangles(
+    lattice_points: np.ndarray, image_shape: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached per-pixel triangle vertices and weights for a complete lattice."""
+
+    key = (image_shape, lattice_points.shape, hash(lattice_points.tobytes()))
+    if key not in _FULL_LATTICE_TRIANGLES:
+        rows, cols = image_shape
+        triangulation: Delaunay = Delaunay(lattice_points)
+        _FULL_LATTICE_TRIANGLES[key] = _bayer_triangle_weights(
+            lattice_points, triangulation.simplices, triangulation.equations, rows, cols,
+        )
+    return _FULL_LATTICE_TRIANGLES[key]
+
+
+def _inside_convex_hull(hull_points: np.ndarray, query: np.ndarray) -> np.ndarray:
+    """Test integer (x, y) queries against the convex hull of integer points, boundary included."""
+
+    # Only each row's outermost sites can lie on the hull.
+    rows_present = np.unique(hull_points[:, 1])
+    order = np.lexsort((hull_points[:, 0], hull_points[:, 1]))
+    sorted_points = hull_points[order]
+    first = np.searchsorted(sorted_points[:, 1], rows_present, side="left")
+    last = np.searchsorted(sorted_points[:, 1], rows_present, side="right") - 1
+    candidates = np.unique(np.concatenate((sorted_points[first], sorted_points[last])), axis=0)
+
+    # Build the hull counterclockwise with the monotone-chain method, in exact integers.
+    candidates = candidates[np.lexsort((candidates[:, 1], candidates[:, 0]))]
+
+    def half(chain_points: np.ndarray) -> list[np.ndarray]:
+        chain: list[np.ndarray] = []
+        for point in chain_points:
+            while len(chain) >= 2:
+                ox, oy = chain[-2]
+                ax, ay = chain[-1]
+                if (ax - ox) * (point[1] - oy) - (ay - oy) * (point[0] - ox) <= 0:
+                    chain.pop()
+                else:
+                    break
+            chain.append(point)
+        return chain
+
+    lower = half(candidates)
+    upper = half(candidates[::-1])
+    hull = np.array(lower[:-1] + upper[:-1], dtype=np.int64)
+    if len(hull) < 3:
+        return np.zeros(len(query), dtype=bool)
+
+    # A query is inside or on the hull when it is left of or on every edge.
+    start = hull
+    end = np.roll(hull, -1, axis=0)
+    qx = query[:, 0].astype(np.int64)[:, None]
+    qy = query[:, 1].astype(np.int64)[:, None]
+    cross = (end[:, 0] - start[:, 0]) * (qy - start[:, 1]) - (end[:, 1] - start[:, 1]) * (qx - start[:, 0])
+    return np.all(cross >= 0, axis=1)
+
+
+def _local_bayer_triangles(
+    lattice_points: np.ndarray,
+    valid: np.ndarray,
+    image_shape: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Triangle vertices and weights for the valid sites of a Bayer lattice, built locally.
+
+    The triangulation of the complete lattice is computed once. Away from
+    missing sites it is also the triangulation of the valid sites, so only
+    the pixels near missing sites are re-triangulated, from the valid sites
+    in a band around them. A local triangle is used only when its
+    circumscribed circle holds no valid site left out of the band, which
+    makes it a triangle of the full triangulation.
+
+    Args:
+        lattice_points (np.ndarray):
+            Zero-based (column, row) coordinates of every site of one channel.
+        valid (np.ndarray):
+            Boolean mask of the sites with a usable sample.
+        image_shape (tuple[int, int]):
+            The ``(rows, cols)`` output grid.
+
+    Returns:
+        Per-pixel vertices (indices into the valid sites, -1 outside) and
+        weights, exactly as triangulating all valid sites would give, or None
+        when a check fails and the whole channel must be triangulated.
+    """
+
+    rows, cols = image_shape
+    n_valid = int(np.count_nonzero(valid))
+    n_missing = len(valid) - n_valid
+    if n_valid < 3 or n_missing > _LOCAL_MAX_MISSING_FRACTION * len(valid):
+        return None
+
+    full_vertices, full_weights = _full_lattice_triangles(lattice_points, image_shape)
+
+    # Map lattice indices to positions among the valid sites.
+    valid_index = np.full(len(valid), -1, dtype=np.int64)
+    valid_index[valid] = np.arange(n_valid)
+    vertices = np.where(full_vertices >= 0, valid_index[np.maximum(full_vertices, 0)], -1)
+    weights = full_weights.copy()
+    if n_missing == 0:
+        return vertices, weights
+
+    # Find the pixels whose triangle may change, and the band of sites to retriangulate.
+    missing_points = lattice_points[~valid]
+    missing_mask = np.zeros(image_shape, dtype=bool)
+    missing_mask[missing_points[:, 1], missing_points[:, 0]] = True
+    affected_mask = scipy.ndimage.maximum_filter(missing_mask, size=2 * _LOCAL_AFFECTED_RADIUS + 1)
+    band_mask = scipy.ndimage.maximum_filter(
+        missing_mask, size=2 * (_LOCAL_AFFECTED_RADIUS + _LOCAL_TRIANGULATION_MARGIN) + 1
+    )
+    affected = np.flatnonzero(affected_mask.ravel())
+
+    # Pixels away from missing sites must keep triangles of valid sites.
+    unaffected = ~affected_mask.ravel()
+    if np.any((full_vertices[unaffected, 0] >= 0) & np.any(vertices[unaffected] < 0, axis=1)):
+        return None
+
+    valid_points = lattice_points[valid]
+    in_band = band_mask[valid_points[:, 1], valid_points[:, 0]]
+    band_sites = np.flatnonzero(in_band)
+    band_points = valid_points[band_sites]
+    # The band's ragged edge can give Qhull a flat (zero-area) triangle, which
+    # the full triangulation never has; triangulate the whole channel instead.
+    try:
+        triangulation: Delaunay = Delaunay(band_points)
+        local_vertices, local_weights = _bayer_triangle_weights(
+            band_points, triangulation.simplices, triangulation.equations, rows, cols,
+        )
+    except (QhullError, ZeroDivisionError):
+        return None
+
+    # Check each local triangle used by an affected pixel against the left-out sites.
+    covered = local_vertices[affected, 0] >= 0
+    used = np.unique(local_vertices[affected[covered]], axis=0)
+    if len(used):
+        a, b, c = (band_points[used[:, k]].astype(np.float64) for k in range(3))
+        d = 2 * (a[:, 0] * (b[:, 1] - c[:, 1]) + b[:, 0] * (c[:, 1] - a[:, 1]) + c[:, 0] * (a[:, 1] - b[:, 1]))
+        if np.any(d == 0):
+            return None
+        a2, b2, c2 = (p[:, 0] ** 2 + p[:, 1] ** 2 for p in (a, b, c))
+        center_x = (a2 * (b[:, 1] - c[:, 1]) + b2 * (c[:, 1] - a[:, 1]) + c2 * (a[:, 1] - b[:, 1])) / d
+        center_y = (a2 * (c[:, 0] - b[:, 0]) + b2 * (a[:, 0] - c[:, 0]) + c2 * (b[:, 0] - a[:, 0])) / d
+        radius = np.hypot(a[:, 0] - center_x, a[:, 1] - center_y)
+        left_out = valid_points[~in_band]
+        if len(left_out):
+            counts = cKDTree(left_out).query_ball_point(
+                np.column_stack((center_x, center_y)), radius * (1 + 1e-9) + 1e-6, return_length=True,
+            )
+            if np.any(counts > 0):
+                return None
+
+    # An affected pixel outside every local triangle must lie outside the valid sites' hull.
+    uncovered = affected[~covered]
+    if len(uncovered):
+        query = np.column_stack((uncovered % cols, uncovered // cols))
+        if np.any(_inside_convex_hull(valid_points, query)):
+            return None
+
+    vertices[affected] = np.where(
+        local_vertices[affected] >= 0, band_sites[np.maximum(local_vertices[affected], 0)], -1
+    )
+    weights[affected] = local_weights[affected]
+    return vertices, weights
+
+
+def _scattered_interpolant_lattice(
+    sample_x: np.ndarray,
+    sample_y: np.ndarray,
+    valid: np.ndarray,
+    valid_values: np.ndarray,
+    image_shape: tuple[int, int],
+) -> np.ndarray:
+    """Interpolate the valid samples of one Bayer channel, as `_scattered_interpolant` does.
+
+    Args:
+        sample_x (np.ndarray):
+            One-based integer column coordinate of every site of the channel.
+        sample_y (np.ndarray):
+            One-based integer row coordinate of every site of the channel.
+        valid (np.ndarray):
+            Boolean mask of the sites with a usable sample.
+        valid_values (np.ndarray):
+            The values at the valid sites, in site order.
+        image_shape (tuple[int, int]):
+            The ``(rows, cols)`` grid to evaluate over.
+
+    Returns:
+        The interpolated grid, shaped ``image_shape``; identical to
+        ``_scattered_interpolant`` on the valid sites. Only the triangles near
+        missing sites are recomputed (see `_local_bayer_triangles`).
+    """
+
+    lattice_points: np.ndarray = np.column_stack((sample_x, sample_y)).astype(np.int64) - 1
+    points: np.ndarray = lattice_points[valid]
+    local = _local_bayer_triangles(lattice_points, valid, image_shape)
+    if local is None:
+        weights: csr_matrix = _bayer_interpolation_weights(points, image_shape)
+    else:
+        weights = _bayer_weights_matrix(points, local[0], local[1], image_shape)
+    return (weights @ valid_values).reshape(image_shape)
+
+
 def _scattered_interpolant(
     sample_x: np.ndarray,
     sample_y: np.ndarray,
@@ -1203,6 +1456,7 @@ def _impute_pixel_values_single(
     *,
     radiometric_correction_map: np.ndarray | None = None,
     linearized_saturation_threshold: float | None = None,
+    local_triangulation: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Replace floor and ceiling samples in one Bayer frame.
 
@@ -1217,6 +1471,11 @@ def _impute_pixel_values_single(
         dst (np.ndarray | None):
             Optional float64 output with the same shape. It must not share
             memory with the input.
+
+        local_triangulation (bool):
+            Re-triangulate only around missing sites (default), or triangulate
+            every channel in full. Both give identical results; the local
+            method is several times faster.
 
     Returns:
         The imputed frame (in dst when supplied), RGB floor counts, and RGB ceiling counts.
@@ -1318,9 +1577,14 @@ def _impute_pixel_values_single(
         # With no usable sample the channel plane is left at zero.
         if np.any(valid_idx):
             # Store this channel plane in the RGB evidence array.
-            rgb_map[:, :, channel] = _scattered_interpolant(
-                sub_x[valid_idx], sub_y[valid_idx], sub_val[valid_idx], (rows, cols)
-            )
+            if local_triangulation:
+                rgb_map[:, :, channel] = _scattered_interpolant_lattice(
+                    sub_x, sub_y, valid_idx, sub_val[valid_idx], (rows, cols)
+                )
+            else:
+                rgb_map[:, :, channel] = _scattered_interpolant(
+                    sub_x[valid_idx], sub_y[valid_idx], sub_val[valid_idx], (rows, cols)
+                )
 
         # Restore Inf and 0 at sub-grid locations so the imputation step can
         # find them again after the interpolation has smoothed over them.
@@ -4622,6 +4886,7 @@ def compute_foveated_opponent_map(
     azimuth: np.ndarray | None = None,
     elevation: np.ndarray | None = None,
     torsion_deg: float | np.ndarray = 0.0,
+    n_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project RGB radiance into gaze-centered Ach, RG, and BY channels.
 
@@ -4648,6 +4913,10 @@ def compute_foveated_opponent_map(
         elevation (np.ndarray | None):
             Output elevation coordinates in degrees; defaults to -90 to 90
             inclusive at 0.5-degree intervals.
+
+        n_threads (int | None):
+            Threads that process frames in parallel; None uses
+            FOVEATION_THREADS. The output does not depend on it.
 
     Returns:
         Opponent maps and effective LMS weights. Single-frame maps have shape
@@ -4753,10 +5022,8 @@ def compute_foveated_opponent_map(
 
     # Reserve one set of effective LMS weights for each frame.
     weights: np.ndarray = np.full((len(frames), 3), np.nan)
-    index: int
-    frame: np.ndarray
-    xy: np.ndarray
-    for index, frame in enumerate(frames):
+    def query_angles(index: int) -> tuple[np.ndarray, np.ndarray]:
+        """Camera azimuth and elevation sampled by each output position for one frame."""
         xy = gaze if shared_fixation else gaze[index]
 
         # Clamp gaze coordinates to the calibrated sensor bounds.
@@ -4796,7 +5063,10 @@ def compute_foveated_opponent_map(
         # Roundoff near the poles can put Y just outside the range of arcsin.
         query_az: np.ndarray = np.rad2deg(np.arctan2(camera_vectors[..., 0], camera_vectors[..., 2]))
         query_el: np.ndarray = np.rad2deg(np.arcsin(np.clip(camera_vectors[..., 1], -1, 1)))
-        rgb: np.ndarray = LinearNDInterpolator(triangulation, frame.reshape(-1, 3))(query_az, query_el)
+        return query_az, query_el
+
+    def finish_frame(index: int, rgb: np.ndarray) -> None:
+        """Convert one frame's interpolated RGB to opponent channels and store it."""
 
         # MATLAB defines coverage from red before replacing individual NaNs.
         coverage: np.ndarray = ~np.isnan(rgb[..., 0])
@@ -4854,6 +5124,45 @@ def compute_foveated_opponent_map(
 
         # Retain the exact weights used for this frame for downstream interpretation.
         weights[index] = w
+
+    # A view whose gaze and torsion are the same in every frame samples the
+    # same camera positions throughout. Interpolate a batch of frames per call
+    # then: each value column is computed exactly as in a single-frame call.
+    constant_view: bool = (
+        len(frames) > 1
+        and (shared_fixation or bool(np.all(gaze == gaze[0])))
+        and bool(np.all(torsion == torsion[0]))
+    )
+    def do_block(start: int) -> None:
+        """Interpolate one batch of frames that share their sampling positions."""
+        block: np.ndarray = frames[start:start + FOVEATION_BATCH_FRAMES]
+        n_block: int = len(block)
+        values: np.ndarray = block.reshape(n_block, -1, 3).transpose(1, 0, 2).reshape(-1, n_block * 3)
+        rgb_block: np.ndarray = LinearNDInterpolator(triangulation, values)(shared_query[0], shared_query[1])
+        rgb_block = rgb_block.reshape(*shared_query[0].shape, n_block, 3)
+        for offset in range(n_block):
+            finish_frame(start + offset, np.ascontiguousarray(rgb_block[..., offset, :]))
+
+    def do_frame(index: int) -> None:
+        """Interpolate one frame at its own sampling positions."""
+        query_az, query_el = query_angles(index)
+        finish_frame(index, LinearNDInterpolator(triangulation, frames[index].reshape(-1, 3))(query_az, query_el))
+
+    # Frames are independent and each writes only its own output rows. SciPy's
+    # interpolation and most NumPy work release the GIL, so threads run in parallel.
+    if constant_view:
+        shared_query: tuple[np.ndarray, np.ndarray] = query_angles(0)
+        task, items = do_block, range(0, len(frames), FOVEATION_BATCH_FRAMES)
+    else:
+        task, items = do_frame, range(len(frames))
+    n_threads = max(1, min(int(FOVEATION_THREADS if n_threads is None else n_threads), len(items)))
+    if n_threads == 1:
+        for item in items:
+            task(item)
+    else:
+        with ThreadPoolExecutor(max_workers=n_threads) as executor:
+            for _ in executor.map(task, items):
+                pass
 
     # Remove the temporary frame axis only when the caller supplied a single image.
     return (result[0], weights[0]) if single else (result, weights)

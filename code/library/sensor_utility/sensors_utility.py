@@ -83,6 +83,7 @@ class TimingLog:
         """
         self.path: Path | None = None if path is None else Path(path)
         self.echo: bool = echo
+        self.lines: list[str] = []
         self._file: TextIO | None = None
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,10 +92,34 @@ class TimingLog:
     def __call__(self, message: str) -> None:
         """Record one line, prefixed with the local date and time."""
         line: str = f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}"
+        self.lines.append(line)
         if self._file is not None:
             self._file.write(line + "\n")
         if self.echo:
             tqdm.write(line)
+
+    def mark(self) -> int:
+        """Return the number of lines so far, to save a later section with save_copy."""
+        return len(self.lines)
+
+    def save_copy(self, final_path: str | Path, start: int = 0, header_lines: int = 0) -> None:
+        """Write the log, or one section of it, to final_path in a single write.
+
+        Used to place a finished log beside the recording's files on the NAS,
+        where a file must arrive complete and is never edited again. A failure
+        is recorded in this log but not raised: the log is a record, not an output.
+
+        Args:
+            final_path: Destination file; its folder must exist.
+            start: First line to include (from mark()).
+            header_lines: Number of opening lines (e.g. the machine description)
+                to include before the section when start is past them.
+        """
+        lines: list[str] = self.lines[:min(header_lines, start)] + self.lines[start:]
+        try:
+            Path(final_path).write_text("\n".join(lines) + "\n")
+        except OSError as error:
+            self(f"could not save the log to {final_path}: {error}")
 
     def close(self) -> None:
         """Close the log file, if any."""
@@ -1426,7 +1451,9 @@ def process_raw_recording(
             path and the local copy deleted (see copy_to_nas). Default: the Desktop.
             None builds the files in place at their final paths.
         timing_log_dir: Local folder for a per-recording timing log
-            (<subject>_<activity>_<recording>_<date>_<time>.log). None keeps no file.
+            (<subject>_<activity>_<recording>_<date>_<time>.log). Once the run has
+            finished, the log is also written beside the processed files as
+            processed_<date>_<time>.log. None keeps no file.
 
     Returns:
         None. Writes world and MS data under GKA and their settings under metadata/GKA in the processed file.
@@ -1510,9 +1537,9 @@ def process_raw_recording(
 
     # Name the timing log after the recording folder, e.g. FLIC_0020_walkOutdoor_1.
     label: str = "_".join(processed_filepaths[0].parts[-4:-1])
+    log_stamp: str = f"{datetime.now():%Y%m%d_%H%M%S}"
     log_path: Path | None = (
-        None if timing_log_dir is None
-        else Path(timing_log_dir) / f"{label}_{datetime.now():%Y%m%d_%H%M%S}.log"
+        None if timing_log_dir is None else Path(timing_log_dir) / f"{label}_{log_stamp}.log"
     )
 
     with ExitStack() as stack:
@@ -1639,6 +1666,10 @@ def process_raw_recording(
                     raise
 
         log(f"finished {label} in {(time.perf_counter() - recording_start) / 3600:.2f} h")
+
+        # Place a copy of the finished log beside the processed files.
+        if log_path is not None:
+            log.save_copy(processed_filepaths[0].parent / f"processed_{log_stamp}.log")
 
 
 def _plot_raw_world_helper(
