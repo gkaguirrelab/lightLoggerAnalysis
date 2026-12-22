@@ -87,7 +87,7 @@ INTERMEDIATE_VIDEO_GZIP_LEVEL: int = 1
 
 
 def process_subjects(
-    subjects_and_activities_to_process: dict[int, set[str]] | None=None,
+    subjects_and_activities_to_process: dict[int, set[str] | dict[str, None]] | None=None,
     subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
     overwrite_existing: dict[str, bool] | None=None,
     verbose: bool=True,
@@ -106,7 +106,9 @@ def process_subjects(
 
     Args:
         subjects_and_activities_to_process: Numeric subject IDs mapped to activity
-            sets. None selects all subjects and activities from the spreadsheets.
+            sets or dictionaries keyed by activity name. Dictionary keys run in
+            insertion order within each subject. Sets have no guaranteed order.
+            None selects all subjects and activities from the spreadsheets.
         subjects_and_activities_to_skip: Subject/activity pairs to exclude.
             Skip pairs take precedence; neither input dictionary is modified.
         overwrite_existing: Per-stage overwrite flags keyed by function name:
@@ -129,7 +131,7 @@ def process_subjects(
         None.
 
     Raises:
-        AssertionError: No subject/activity pairs survive filtering, a selected
+        AssertionError: No subjects were supplied, a selected
             activity has no recordings for either sensor, or the GKA and Neon
             recording numbers differ.
 
@@ -158,7 +160,7 @@ def process_subjects(
         overwrite_existing = {}
 
     # First, resolve the requested subjects and activities for the entire pipeline.
-    selected_subjects_and_activities: dict[int, set[str]] = _get_desired_subjects_and_activities(
+    selected_subjects_and_activities: dict[int, dict[str, None]] = _get_desired_subjects_and_activities(
         subjects_and_activities_to_process, subjects_and_activities_to_skip
     )
 
@@ -170,7 +172,7 @@ def process_subjects(
     )
 
     for subject_id in subject_iterator:
-        activities = natsorted(selected_subjects_and_activities[subject_id])
+        activities: dict[str, None] = selected_subjects_and_activities[subject_id]
         for activity in tqdm(activities, desc="Processing Activities", leave=False, disable=not verbose):
             with tempfile.TemporaryDirectory(dir=pathlib.Path.home() / "Desktop", prefix="temp_FLIC_processing_") as processing_dir:
                 subject_and_activity: dict[int, set[str]] = {subject_id: {activity}}
@@ -275,6 +277,270 @@ def process_subjects(
                         )
                         continue
             
+
+                if rebuild_intermediate or overwrite_existing.get("clean_eye_data", False):
+                    # Clean the eye measurements and mapped gaze for each recording.
+                    if verbose:
+                        tqdm.write(f"{label} | Cleaning eye data")
+
+                    try:
+                        clean_eye_data(
+                            src_dir=raw_dir,
+                            dst_dir=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("clean_eye_data", False),
+                            verbose=verbose,
+                            save_comparison_plot=False,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | clean_eye_data failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
+                if rebuild_intermediate:
+                    if verbose:
+                        tqdm.write(f"{label} | Generating intermediate HDF5")
+
+                    try:
+                        generate_intermediate_hdf5(
+                            raw_dir=raw_dir,
+                            processing_dir=processing_dir,
+                            data_dir=data_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("generate_intermediate_hdf5", False),
+                            verbose=verbose,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | generate_intermediate_hdf5 failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
+                # Then, run the world transformation pipeline on the world data
+                if verbose:
+                    tqdm.write(f"{label} | Transforming world and MS data")
+
+                try:
+                    run_transformation_pipeline(
+                        src_dir=raw_dir,
+                        data_dir=data_dir,
+                        subjects_and_activities_to_process=subject_and_activity,
+                        overwrite_existing=overwrite_existing.get("run_transformation_pipeline", False),
+                        verbose=verbose,
+                        n_workers=n_workers,
+                        demosaic_n_workers=demosaic_n_workers,
+                        local_intermediate_dir=processing_dir,
+                    )
+                except Exception as error:
+                    traceback.print_exc()
+                    warnings.warn(
+                        f"{label} | run_transformation_pipeline failed: {error}. Skipping the remaining stages for this activity.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+
+    return
+
+
+def process_activities(
+    activities_and_subjects_to_process: dict[str, set[int] | dict[int, None]] | None=None,
+    activities_and_subjects_to_skip: dict[str, set[int]] | None=None,
+    overwrite_existing: dict[str, bool] | None=None,
+    verbose: bool=True,
+    *,
+    raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+    data_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+    n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
+    demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
+) -> None:
+    """Run the notebook's processing stages through world/MS transformation.
+
+    For each selected subject and activity, stage Neon files in a temporary Desktop folder, generate
+    world videos, map gaze, clean eye data and write intermediate.hdf5.
+    Integrity checks and the later virtual-foveation/SPD stages are excluded.
+    A stage failure prints its traceback, warns, and skips the rest of that activity.
+
+    Args:
+        activities_and_subjects_to_process: Activity names mapped to subject
+            sets or dictionaries keyed by numeric subject ID. Activities run in
+            insertion order, as do subject dictionaries. Sets have no guaranteed order.
+            None selects all subjects and activities from the spreadsheets.
+        activities_and_subjects_to_skip: Activity/subject pairs to exclude.
+            Skip pairs take precedence; neither input dictionary is modified.
+        overwrite_existing: Per-stage overwrite flags keyed by function name:
+            generate_world_videos, generate_egocentric_mapper_results,
+            clean_eye_data, run_transformation_pipeline,
+            generate_intermediate_hdf5, and populate_FLIC_data.
+            Missing keys and False values preserve existing outputs for that
+            stage. None defaults to False for every stage. If an intermediate
+            file is missing or incomplete, run all stages through HDF5 generation.
+            Generating an intermediate file also runs eye cleaning if needed.
+            After cleanup, regenerate the staged inputs before rebuilding.
+        verbose: Show subject and activity progress bars, stage messages, and eye-cleaning plots.
+        raw_dir: Directory containing the already acquired raw recordings.
+        data_dir: FLIC_data experiment root for intermediate.hdf5
+            and both processed files, grouped by subject, activity and recording.
+        n_workers: Number of workers for world-frame imputation.
+        demosaic_n_workers: Number of workers for world-frame demosaicing.
+
+    Returns:
+        None.
+
+    Raises:
+        AssertionError: No activities were supplied, a selected
+            activity has no recordings for either sensor, or the GKA and Neon
+            recording numbers differ.
+
+    Notes:
+        The Desktop and data_dir must already exist. Each activity gets its own
+        temporary folder, removed when the activity finishes or fails.
+
+        data_dir is on the NAS, where a file cannot be edited or renamed once it
+        has arrived. intermediate.hdf5 and both processed files are therefore
+        built in local temporary folders and copied once each to data_dir under
+        their final names (sensors_utility.copy_to_nas). The transformation
+        step reads the local copy of intermediate.hdf5 when this run built it.
+        A failed copy leaves the finished file in
+        sensors_utility.COPY_FAILED_DIR. Timing logs go to
+        sensors_utility.DEFAULT_TIMING_LOG_DIR, and each finished log is also
+        written once beside the recording's files (intermediate_<date>_<time>.log,
+        processed_<date>_<time>.log).
+
+    World-video settings match the notebook (digital gain and missing-frame
+    filling enabled; calibration corrections and debayering disabled). The
+    final transformation retains its world and joint MS processing. Set both
+    worker counts to 1 for serial transformation.
+    """
+    # Default to preserving existing outputs for every stage.
+    if(overwrite_existing is None):
+        overwrite_existing = {}
+
+    # First, resolve the requested activities and subjects for the entire pipeline.
+    selected_activities_and_subjects: dict[str, dict[int, None]] = _get_desired_activities_and_subjects(
+        activities_and_subjects_to_process, activities_and_subjects_to_skip
+    )
+
+    # Process all stages for one activity before moving on to the next activity.
+    activity_names: list[str] = list(selected_activities_and_subjects.keys())
+    activity_iterator: Iterable[str] = (
+        tqdm(activity_names, desc="Processing Activities", leave=True)
+        if verbose else activity_names
+    )
+
+    for activity in activity_iterator:
+        subject_ids: dict[int, None] = selected_activities_and_subjects[activity]
+        for subject_id in tqdm(subject_ids, desc="Processing Subjects", leave=False, disable=not verbose):
+            with tempfile.TemporaryDirectory(dir=pathlib.Path.home() / "Desktop", prefix="temp_FLIC_processing_") as processing_dir:
+                subject_and_activity: dict[int, set[str]] = {subject_id: {activity}}
+                label: str = f"FLIC_{subject_id:04d}/{activity}"
+
+                # Let's get the activity folder for the raw directory
+                raw_activity_dir: pathlib.Path = pathlib.Path(raw_dir) / f"FLIC_{subject_id}" / activity
+
+                # Let's get the Neon and GKA recording numbers
+                gka_recording_numbers: set[str] = {
+                    path.name for path in (raw_activity_dir / "GKA").glob("*")
+                    if path.name.isdigit() and path.is_dir()
+                }
+                neon_recording_numbers: set[str] = {
+                    path.name for path in (raw_activity_dir / "Neon").glob("*")
+                    if path.name.isdigit() and path.is_dir()
+                }
+
+                # Assert that we have all valid recording numbers
+                assert len(gka_recording_numbers) > 0
+                assert len(neon_recording_numbers) > 0
+                assert gka_recording_numbers == neon_recording_numbers
+
+                # Check to see if the intermediate hdf5 files have been generated
+                data_activity_dir: pathlib.Path = pathlib.Path(data_dir) / label
+                intermediate_files_missing: bool = any(
+                    not sensors_utility._is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
+                    for number in gka_recording_numbers
+                )
+
+                # Completed intermediates have their staged inputs removed. Recreate
+                # missing inputs on an explicit rebuild, respecting each overwrite flag.
+                rebuild_intermediate = intermediate_files_missing or overwrite_existing.get("generate_intermediate_hdf5", False)
+
+                if rebuild_intermediate or overwrite_existing.get("populate_FLIC_data", False):
+                    if verbose:
+                        tqdm.write(f"{label} | Copying raw Neon eye data and videos")
+
+                    try:
+                        populate_FLIC_data(
+                            raw_dir_path=raw_dir,
+                            data_dir_path=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("populate_FLIC_data", False),
+                            verbose=verbose,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | populate_FLIC_data failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
+                if rebuild_intermediate or overwrite_existing.get("generate_world_videos", False):
+                    if verbose:
+                        tqdm.write(f"{label} | Generating world videos")
+
+                    try:
+                        generate_world_videos(
+                            src_dir=raw_dir,
+                            dst_dir=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("generate_world_videos", False),
+                            verbose=verbose,
+                            apply_digital_gain=True,
+                            apply_color_weights=False,
+                            debayer_images=False,
+                            apply_floor_ceiling=False,
+                            apply_fielding_function=False,
+                            linearize_camera_responsivity=False,
+                            fill_missing_frames=True,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | generate_world_videos failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
+                if rebuild_intermediate or overwrite_existing.get("generate_egocentric_mapper_results", False):
+                    if verbose:
+                        tqdm.write(f"{label} | Mapping Neon gaze to world videos")
+
+                    try:
+                        generate_egocentric_mapper_results(
+                            src_dir=raw_dir,
+                            dst_dir=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("generate_egocentric_mapper_results", False),
+                            verbose=verbose,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | generate_egocentric_mapper_results failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
 
                 if rebuild_intermediate or overwrite_existing.get("clean_eye_data", False):
                     # Clean the eye measurements and mapped gaze for each recording.
@@ -530,14 +796,14 @@ def get_activity_names(FLIC_subject_dir: str="/Users/zacharykelly/Library/CloudS
 
 
 def _get_desired_subjects_and_activities(
-    subjects_and_activities_to_process: dict[int, set[str]] | None,
+    subjects_and_activities_to_process: dict[int, set[str] | dict[str, None]] | None,
     subjects_and_activities_to_skip: dict[int, set[str]] | None,
-) -> dict[int, set[str]]:
+) -> dict[int, dict[str, None]]:
     """Return the requested subject/activity pairs after applying exclusions.
 
     Args:
         subjects_and_activities_to_process: Numeric subject IDs mapped to sets
-            of activity names. None selects every subject from get_subject_ids()
+            or dictionaries of activity names. None selects every subject from get_subject_ids()
             with every activity from get_activity_names(). An empty dictionary
             raises AssertionError because there is nothing to process.
         subjects_and_activities_to_skip: Numeric subject IDs mapped to sets of
@@ -545,13 +811,12 @@ def _get_desired_subjects_and_activities(
             in both dictionaries are skipped without a warning.
 
     Returns:
-        A nonempty dictionary containing independent sets of selected activities
-        for each subject. Subjects with no remaining activities are omitted.
-        Neither input dictionary nor its activity sets are modified.
+        Each requested subject maps to an independent dictionary of activity
+        names in input iteration order. Subjects with no activities map to {}.
+        Neither input is modified.
 
     Raises:
-        AssertionError: The default subject or activity collection is empty,
-            or no subject/activity pairs remain after filtering.
+        AssertionError: No subjects were supplied or a default collection is empty.
     """
 
     # When we have no specific set of subjects / activities to process,
@@ -569,51 +834,67 @@ def _get_desired_subjects_and_activities(
     if subjects_and_activities_to_skip is None:
         subjects_and_activities_to_skip = {}
 
-    # Create a default dict of sets to store the pairs of subjects 
-    # and activities that are actually desired 
-    selected_subjects_and_activities: defaultdict[int, set[str]] | dict[int, set[str]] = defaultdict(set)
-
-    # First, we go over each subject in the processing list and 
-    # and get their activiites
+    selected_subjects_and_activities: dict[int, dict[str, None]] = {}
     for subject, requested_activities in subjects_and_activities_to_process.items():
-
-        # If the subject is not even in the skip dictionary, we can entirely just add this 
-        # subject to the final dictionary 
-        if(subject not in subjects_and_activities_to_skip):
-
-            # Only add subjects that have requested activities, even 
-            # if they were not in the skip dict 
-            if(len(requested_activities) == 0):
-                continue 
-
-            selected_subjects_and_activities[subject] = requested_activities.copy()
-            continue 
-
-        # Otherwise, we need to filter the activities for this subject 
-        activities_to_skip: set[str] = subjects_and_activities_to_skip[subject]
-
-        # First, iterate over the requested activities
+        selected_subjects_and_activities[subject] = {}
+        skipped: set[str] = subjects_and_activities_to_skip.get(subject, set())
         for activity in requested_activities:
+            if activity not in skipped:
+                selected_subjects_and_activities[subject][activity] = None
 
-            # If that activitiy is an activity to skip
-            # do not add it to the final set 
-            if activity in activities_to_skip:
-                continue
-
-            # Otherwise, add it to the final set 
-            selected_subjects_and_activities[subject].add(activity)
-
-
-        # If a subject has no activities, just remove them from the final filtering 
-        if(len(selected_subjects_and_activities[subject ]) == 0):
-            selected_subjects_and_activities.pop(subject)
-
-    # Convert the default dict to normal dict, and make sure there are at least some subjects and activities to process 
-    selected_subjects_and_activities = dict(selected_subjects_and_activities)
-    assert len(selected_subjects_and_activities) > 0, f"No subjects survived filtering for desired / undesired"
-    assert max(len(activities) for subject, activities in selected_subjects_and_activities.items()), f"No activities for any subject survived filtering for desired / undesired "
-
+    assert selected_subjects_and_activities, "No subjects supplied"
     return selected_subjects_and_activities
+
+
+def _get_desired_activities_and_subjects(
+    activities_and_subjects_to_process: dict[str, set[int] | dict[int, None]] | None,
+    activities_and_subjects_to_skip: dict[str, set[int]] | None,
+) -> dict[str, dict[int, None]]:
+    """Return the requested activity/subject pairs after applying exclusions.
+
+    Args:
+        activities_and_subjects_to_process: Activity names mapped to sets
+            or dictionaries of numeric subject IDs. None selects every activity from get_activity_names()
+            with every subject from get_subject_ids(). An empty dictionary
+            raises AssertionError because there is nothing to process.
+        activities_and_subjects_to_skip: Activity names mapped to sets of
+            subject IDs to exclude. None means no exclusions. Pairs present
+            in both dictionaries are skipped without a warning.
+
+    Returns:
+        Each requested activity maps to an independent dictionary of subject
+        IDs in input iteration order. Activities with no subjects map to {}.
+        Neither input is modified.
+
+    Raises:
+        AssertionError: No activities were supplied or a default collection is empty.
+    """
+
+    # When we have no specific set of activities / subjects to process,
+    # let's make the dictionary the default (all activities and all subjects)
+    if activities_and_subjects_to_process is None:
+        subject_ids: set[int] = set(get_subject_ids().keys())
+        activity_names: set[str] = get_activity_names()
+
+        assert len(subject_ids) > 0, f"Subject ids len is 0"
+        assert len(activity_names) > 0, f"Activity names len is 0"
+
+        activities_and_subjects_to_process = {activity: subject_ids for activity in activity_names}
+
+    # If we did not specify activities to skip, just set an empty dictionary
+    if activities_and_subjects_to_skip is None:
+        activities_and_subjects_to_skip = {}
+
+    selected_activities_and_subjects: dict[str, dict[int, None]] = {}
+    for activity, requested_subjects in activities_and_subjects_to_process.items():
+        selected_activities_and_subjects[activity] = {}
+        skipped: set[int] = activities_and_subjects_to_skip.get(activity, set())
+        for subject in requested_subjects:
+            if subject not in skipped:
+                selected_activities_and_subjects[activity][subject] = None
+
+    assert selected_activities_and_subjects, "No activities supplied"
+    return selected_activities_and_subjects
 
 
 def get_pupil_cloud_apikey() -> str:
@@ -1874,7 +2155,7 @@ def generate_intermediate_hdf5(processing_dir: str,
         egocentric_mapper_metadata.pkl.
 
     Raises:
-        AssertionError: No subject/activity pairs remain after filtering or
+        AssertionError: No subjects were supplied or
             a required sensor input fails validation.
         FileNotFoundError: A required directory, CSV, mapper metadata file or video is missing.
         NotADirectoryError: An expected directory is a file.
