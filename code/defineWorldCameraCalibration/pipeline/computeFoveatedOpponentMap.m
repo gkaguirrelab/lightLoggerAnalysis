@@ -21,6 +21,18 @@ function [postRecepMap, coneWeights, AzGrid, ElGrid, cameraIllumLux, torsionDeg]
 %   wL_eff, wM_eff, wS_eff - Fixed cone weights when not balancing neutral
 %   torsionDeg            - Eye torsion to apply about the line of sight in
 %                           degrees (default: 0; NaN is treated as 0)
+%   antiAliasSigmaDeg     - Standard deviation in degrees of a Gaussian
+%                           low-pass applied to the camera image before
+%                           resampling. Removes detail finer than the output
+%                           grid, which would otherwise alias and flicker
+%                           with gaze motion. See antiAliasFilter.
+%                           Illuminance is computed from the unfiltered
+%                           image. Default NaN: use sigmaDeg from
+%                           derived/antiAliasSigma.mat (made by
+%                           selectAntiAliasSigma). 0 disables the filter.
+%   degPerPixel           - Camera pixel spacing used to convert
+%                           antiAliasSigmaDeg to pixels. Default NaN: use
+%                           degPerPixel from derived/antiAliasSigma.mat
 %
 % Outputs:
 %   postRecepMap          - Resampled post-receptoral opponent channels (Ach, RG, BY)
@@ -40,9 +52,28 @@ arguments
     options.wM_eff (1,1) double = 1.33
     options.wS_eff (1,1) double = 5
     options.torsionDeg (1,1) double = 0
+    options.antiAliasSigmaDeg (1,1) double = NaN
+    options.degPerPixel (1,1) double = NaN
 end
 
-persistent nativeAzimuthMap nativeElevationMap F_interp rgb2lmsMatrix rgb2lumVector
+persistent nativeAzimuthMap nativeElevationMap F_interp rgb2lmsMatrix rgb2lumVector antiAliasSigma
+
+% Load the anti-alias filter chosen by selectAntiAliasSigma
+if isempty(antiAliasSigma)
+    sigmaFileName = fullfile(...
+        tbLocateProjectSilent('lightLoggerAnalysis'),...
+        'derived',...
+        'antiAliasSigma.mat');
+    antiAliasSigma = load(sigmaFileName, 'antiAliasSigma').antiAliasSigma;
+end
+if isnan(options.antiAliasSigmaDeg)
+    options.antiAliasSigmaDeg = antiAliasSigma.sigmaDeg;
+end
+if isnan(options.degPerPixel)
+    options.degPerPixel = antiAliasSigma.degPerPixel;
+end
+mustBeNonnegative(options.antiAliasSigmaDeg);
+mustBePositive(options.degPerPixel);
 
 % Load the uniform transformation matrices from the derived directory
 if isempty(rgb2lmsMatrix) || isempty(rgb2lumVector)
@@ -70,6 +101,13 @@ fullRadianceFlat = reshape(integratedRadianceMap, [], 3);
 validFullMask = ~isnan(fullRadianceFlat(:,1));
 fullLuminanceFlat = (rgb2lumVector * fullRadianceFlat(validFullMask, :)')';
 cameraIllumLux = mean(fullLuminanceFlat,'omitnan')*pi;
+
+% Low-pass the camera image to the output grid's resolution before
+% resampling, so detail the grid cannot represent does not alias
+if options.antiAliasSigmaDeg > 0
+    integratedRadianceMap = antiAliasFilter(integratedRadianceMap, ...
+        options.antiAliasSigmaDeg / options.degPerPixel);
+end
 
 % Get the image dimensions and handle default gaze
 [H_native, W_native, ~] = size(integratedRadianceMap);

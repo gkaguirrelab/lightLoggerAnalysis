@@ -382,6 +382,7 @@ def _process_raw_world_helper(
     demosaic_n_workers: int = world_util.WORLD_DEMOSAIC_WORKERS,
     torsion_deg: np.ndarray | None | Sequence[np.ndarray | None] = None,
     timing_log: "TimingLog | None" = None,
+    anti_alias_sigma_deg: float = world_util.WORLD_ANTI_ALIAS_SIGMA_DEG,
 ) -> None:
     """Transform the full world recording into one or more compressed native HDF5 files.
 
@@ -409,6 +410,9 @@ def _process_raw_world_helper(
         demosaic_n_workers: Independent demosaicing worker count, default
             WORLD_DEMOSAIC_WORKERS (16). Workers are reused across chunks.
             Set both worker counts to 1 for fully serial processing.
+        anti_alias_sigma_deg: Gaussian low-pass (degrees) applied to the camera
+            frames before foveation, default world_util.WORLD_ANTI_ALIAS_SIGMA_DEG
+            (0 disables it); recorded in the processed files' metadata.
         timing_log: Where to report per-chunk load, compute and write times.
             None prints them only when verbose.
 
@@ -756,6 +760,7 @@ def _process_raw_world_helper(
                 frame_buffer, agc_settings, gazes[0][frame_slice], age, n_workers=n_workers, demosaic_pool=demosaic_pool,
                 torsion_deg=torsions[0][frame_slice],
                 views=[(gaze[frame_slice], torsion[frame_slice]) for gaze, torsion in zip(gazes, torsions)],
+                anti_alias_sigma_deg=anti_alias_sigma_deg,
             )
             compute_s: float = time.perf_counter() - compute_start
 
@@ -1465,6 +1470,7 @@ def process_raw_recording(
     median_gaze: bool | Sequence[bool] = False,
     local_staging_dir: str | Path | None = DEFAULT_LOCAL_STAGING_DIR,
     timing_log_dir: str | Path | None = DEFAULT_TIMING_LOG_DIR,
+    anti_alias_sigma_deg: float = world_util.WORLD_ANTI_ALIAS_SIGMA_DEG,
 ) -> None:
     """Process world-camera data first, then joint minispectrometer spectra.
 
@@ -1484,6 +1490,9 @@ def process_raw_recording(
         n_workers: World imputation workers, default WORLD_IMPUTATION_WORKERS.
         demosaic_n_workers: Independent world demosaicing workers, default
             WORLD_DEMOSAIC_WORKERS (16). Set both counts to 1 for serial execution.
+        anti_alias_sigma_deg: Gaussian low-pass (degrees) applied to the camera
+            frames before foveation, default world_util.WORLD_ANTI_ALIAS_SIGMA_DEG
+            (0 disables it); recorded in the processed files' metadata.
 
         age: Required participant age forwarded to world reconstruction.
         median_gaze: Use the median aligned X and Y gaze coordinates and the median
@@ -1587,7 +1596,7 @@ def process_raw_recording(
     with ExitStack() as stack:
         log: TimingLog = stack.enter_context(TimingLog(log_path, echo=verbose))
         log(f"processing {label} on {describe_machine()}")
-        log(f"imputation workers {n_workers}, demosaic workers {demosaic_n_workers}")
+        log(f"imputation workers {n_workers}, demosaic workers {demosaic_n_workers}, anti-alias sigma {anti_alias_sigma_deg:g} deg")
         log(f"raw chunks {path_to_raw}")
         log(f"intermediate {intermediate_filepath}")
         recording_start: float = time.perf_counter()
@@ -1677,6 +1686,7 @@ def process_raw_recording(
             chunk_range=chunk_ranges["W"],
             overwrite_existing=overwrite_existing, verbose=verbose,
             n_workers=n_workers, demosaic_n_workers=demosaic_n_workers,
+            anti_alias_sigma_deg=anti_alias_sigma_deg,
             timing_log=log,
         )
 
