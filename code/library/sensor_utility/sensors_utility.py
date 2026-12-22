@@ -1324,6 +1324,48 @@ def _process_raw_ms_helper(
 
 
 
+def _copy_ms_results(
+    source_filepath: str | Path,
+    target_filepath: str | Path,
+    overwrite_existing: bool = False,
+) -> bool:
+    """Copy the processed MS groups from one processed file to another.
+
+    Args:
+        source_filepath: A processed file whose MS groups are finished.
+        target_filepath: A processed file with the same world reconstruction.
+        overwrite_existing: Replace the MS groups even if the target is complete.
+
+    Returns:
+        True if the groups were copied (or the target was already complete),
+        False if the target's world timestamps or RGB averages differ from the
+        source's, in which case nothing was changed.
+
+    Notes:
+        The MS fit reads only the world timestamps and RGB averages, so equal
+        inputs give the same results; HDF5 object copies keep every stored
+        value, attribute and storage setting.
+    """
+    if not overwrite_existing and _is_hdf5_complete(target_filepath):
+        return True
+
+    inputs: tuple[str, ...] = (
+        "metadata/GKA/worldProcessed/agcSettings/timestamps", "GKA/worldProcessed/averageFrames",
+    )
+    with h5py.File(source_filepath, "r") as source, h5py.File(target_filepath, "a") as target:
+        for path in inputs:
+            if path not in target or not np.array_equal(source[path][:], target[path][:], equal_nan=True):
+                return False
+
+        target.attrs["completed"] = False
+        for path in ("M", "GKA/MSProcessed", "metadata/GKA/MSProcessed"):
+            if path in target:
+                del target[path]
+        source.copy(source["GKA/MSProcessed"], target["GKA"], name="MSProcessed")
+        source.copy(source["metadata/GKA/MSProcessed"], target["metadata/GKA"], name="MSProcessed")
+    return True
+
+
 def _is_hdf5_complete(hdf5_path: str | Path) -> bool:
     """Return False if the file is missing or its root completed flag is unset."""
     if not os.path.isfile(hdf5_path):
@@ -1638,15 +1680,28 @@ def process_raw_recording(
             timing_log=log,
         )
 
-        for processed_filepath in build_paths:
-            _process_raw_ms_helper(
-                processed_filepath, recording_metadata,
-                ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
-                chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
-                verbose=verbose,
-            )
+        # The MS fit depends only on world timestamps and RGB averages, which
+        # are the same in every file: fit once, then copy the results.
+        ms_start: float = time.perf_counter()
+        _process_raw_ms_helper(
+            build_paths[0], recording_metadata,
+            ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
+            chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
+            verbose=verbose,
+        )
+        for processed_filepath in build_paths[1:]:
+            if not _copy_ms_results(build_paths[0], processed_filepath, overwrite_existing=overwrite_existing):
+                # The world inputs differ (not expected), so fit this file too.
+                _process_raw_ms_helper(
+                    processed_filepath, recording_metadata,
+                    ms_files=files_by_sensor["M"], world_files=files_by_sensor["W"],
+                    chunk_range=chunk_ranges["M"], overwrite_existing=overwrite_existing,
+                    verbose=verbose,
+                )
+        log(f"MS: {time.perf_counter() - ms_start:.0f} s")
 
-            # Mark this processed file as completely finished
+        # Mark each processed file as completely finished
+        for processed_filepath in build_paths:
             with h5py.File(processed_filepath, "r+") as output:
                 output.attrs["completed"] = True
 
