@@ -1171,7 +1171,20 @@ def _process_raw_ms_helper(
             rgb: np.ndarray = np.full((len(timestamps), 3), np.nan, dtype=float)
             for reading_index in np.where(has_world_frames)[0]:
                 first, stop = world_frame_index_bounds[reading_index]
-                rgb[reading_index] = average_frames[first:stop].mean(axis=0)
+                window: np.ndarray = average_frames[first:stop]
+
+                # A frame whose radiance conversion failed is NaN. This happens
+                # for the saturated start-up frames some recordings begin with
+                # (digital gain 10, beyond the set-point inversion's range).
+                # Average the remaining frames; a window with none stays NaN.
+                finite_rows: np.ndarray = np.all(np.isfinite(window), axis=1)
+                if finite_rows.all():
+                    rgb[reading_index] = window.mean(axis=0)
+                elif finite_rows.any():
+                    rgb[reading_index] = window[finite_rows].mean(axis=0)
+
+            # Windows with no usable frame are left out of the fit, like uncovered ones.
+            has_world_frames &= np.all(np.isfinite(rgb), axis=1)
 
             assert np.all(np.isfinite(rgb[has_world_frames])), "Nonfinite camera RGB averages in MS windows"
 
