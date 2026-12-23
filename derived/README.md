@@ -1,4 +1,4 @@
-Stored here are results of various calibration operations. These parameters are subsequently used in the processing pipeline of recordings using the light logger. Every MAT artifact includes a top-level `README` variable describing its contents and provenance. MATLAB generators must write artifacts through `saveDerivedFile`, Python generators must use `save_derived_mat`, and complete derivation workflows should call `validateDerivedFilesHaveREADME` before finishing.
+Stored here are results of various calibration operations. These parameters are subsequently used in the processing pipeline of recordings using the light logger. Every MAT artifact includes a top-level `README` variable describing its contents and provenance. MATLAB generators save their file directly into this directory with a `README` built in the generator, writing to a temporary file and then moving it into place (see `selectAntiAliasSigma.m`); `saveDerivedFile` is deprecated. Python generators must use `save_derived_mat`, and complete derivation workflows should call `validateDerivedFilesHaveREADME` before finishing.
 
 ## `deltaSteradians.mat`
 
@@ -106,3 +106,199 @@ positions from frame to frame. Its fields are:
 load it; passing a σ of 0 disables the filter. The value used is recorded in
 each processed file under `metadata/GKA/worldProcessed/antiAliasSigmaDeg`.
 Regenerate it if the output grid changes.
+
+## `aprilTagParallax.mat`
+
+The output of
+[`defineAprilTagParallax.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineAprilTagParallax.m).
+Measurements of the AprilTag hold that opens each recording, seen by both
+the Neon scene camera and the world camera.
+`defineSceneToWorldCameraGeometry.m` reads it to set the length of the lens
+offset (see below). The measurement reads the scene and world video of each
+intermediate file (read-only, about 40 s per recording), so it runs once
+and is rerun as recordings arrive; the geometry fit then takes seconds.
+
+For each recording (by default every `intermediate.hdf5` of walkOutdoor,
+walkBiopond and sitBiopond, since only outdoor recordings have distant
+features):
+
+1. The tag (tag36h11, ID 10) is searched for in every 10th scene frame in
+   the first 240 s of the world recording; the hold is the span of those
+   detections, padded by 1 s, then searched frame by frame.
+2. For each scene detection, the world frame nearest in time (within 20 ms)
+   is searched at 2×. Each pair gives the tag centre's ray in each camera
+   and its angular side in the scene camera. Detections more than 1.35× the
+   median size (close-ups after the hold) are dropped.
+3. In 24 frames over the hold, SIFT features are matched between the scene
+   frame (scaled 0.45, to the world camera's scale) and the world frame.
+
+Scene pixels are turned into rays through Neon's own gaze rows (pixel ↔
+azimuth, elevation); world pixels through `cameraToVisualAngles.mat`.
+Variables:
+
+- `tagHolds`: one element per recording, with `file`, `subject`,
+  `activity`, `status` (`measured`, or why not: no scene or world video,
+  file not marked completed, tag not detected in the scene video, tag not
+  detected in a matching world frame), `tagScene` and `tagWorld` (n × 3 unit
+  rays, x right, y down, z forward), `tagSideDeg`, `tagTime` (common clock,
+  s), and `farScene`, `farWorld` (m × 3 rays of matched features).
+- `tagId`, `dateGenerated`.
+
+Version 1 measured the four local walkOutdoor intermediates (FLIC_0020,
+0042, 1044, 1047). `rig_gaze_mapping.measure_tag_hold` is the Python
+version (OpenCV detectors, so close but not identical);
+`rig_gaze_mapping.load_tag_holds` reads this file.
+
+## `aprilTagSize.mat`
+
+The output of
+[`defineAprilTagSize.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineAprilTagSize.m).
+The size of the AprilTag that an experimenter holds at the end of a tape
+measure at the start of every recording. Seen by both the Neon scene camera
+and the world camera, it gives a target at a known distance (side divided
+by angular size) for checking the parallax between the cameras. Variables:
+
+- `tagFamily` (`tag36h11`) and `tagId` (10).
+- `tagSizeMm`: 127.0, the side of the tag's black square, which is the
+  square an AprilTag detector returns as the tag's corners.
+- `tagSizeSource`: the source,
+  [`data/aprilTagSpecs/apriltags-a4.pdf`](../data/aprilTagSpecs/), the FIRST
+  Tech Challenge CENTERSTAGE AprilTag set (version 1, 9 Sep 2023), which
+  gives "Large AprilTag ID: 10, Printed Size: 5 inches (127 mm)". The lab's
+  instructions print it at 100%.
+
+The value is a constant from the specification; regenerate with
+`defineAprilTagSize` only if the tag changes.
+
+## `vergenceBiasPrior.mat`
+
+The output of
+[`defineVergenceBiasPrior.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineVergenceBiasPrior.m).
+The population's vergence bias: the vergence of the eyes' optical axes
+(Neon 3D eye states) when looking at infinity. Each recording's own bias is
+normally calibrated at its opening AprilTag hold by the `map_gaze_to_world`
+stage. This file is the fallback for a recording whose hold is missing or
+unusable: the stage then uses the population's bias, capped so that the
+recording's 5th-percentile fixation (its farthest) is no farther than
+infinity. Neither depends on the activity, so the fallback applies to
+activities not yet measured, and no recording's processing reads another
+recording.
+
+For each recording (by default every `intermediate.hdf5` of the seven
+activities, read-only, about 50 s each):
+
+1. `detectTagFrames.m` finds the tag (tag36h11, ID 10) in the scene video:
+   every 10th frame in the first 300 s, then frame by frame over that span
+   padded by 1 s.
+2. `mapGazeToWorldCamera.m` (`fixationsOnly`) calibrates vergence on the tag
+   frames. Tag corners become rays through a degree-5 polynomial fitted to
+   Neon's own gaze rows (pixel → azimuth, elevation). In each frame where at
+   least 5 eye samples within 50 ms have the gaze within 3° of the tag
+   centre, the tag's inverse distance is its angular side over 127 mm, and
+   the vergence is their median. The bias is the median over frames of
+   measured minus geometric vergence (interpupillary distance × inverse
+   distance), assuming vergence follows distance with unit gain. A hold
+   needs 20 such frames.
+
+Variables:
+
+- `populationVergenceBiasDeg`: the median over participants of each
+  participant's median bias (deg), so participants with more recordings do
+  not count more.
+- `nParticipants`, `nRecordings`: how many entered it.
+- `recordings`: one element per recording read, with `file`, `subject`,
+  `activity`, `status` (`measured`, or why not: file not marked completed,
+  no scene video, tag not detected in the scene video, tag not fixated in
+  enough frames), `vergenceBiasDeg`, `tagFramesUsed` and `tagDistanceM`.
+- `dateGenerated`.
+
+Biases differ widely between participants (−5.9° to +0.4° in the first five
+recordings), which is why each recording calibrates its own and the
+fallback is capped by the recording's own fixations. Leaving out each
+participant in turn, the capped fallback came within 0.06–0.30 1/m of the
+recording's own tag calibration (0.06 1/m for the −5.9° participant, where
+the uncapped value is 1.5 1/m off). The current file (23 Dec 2026) is
+−0.58° from 5 recordings of 4 participants (FLIC_0020 `read` and
+`walkOutdoor`; FLIC_0042, FLIC_1044 and FLIC_1047 `walkOutdoor`). Rerun as
+recordings arrive.
+`rig_gaze_mapping.measure_tag_vergence` is the Python version of the
+per-recording step (OpenCV detector: biases agree within 0.13°);
+`rig_gaze_mapping.load_vergence_bias_prior` reads this file.
+
+## `sceneToWorldCameraGeometry.mat`
+
+The output of
+[`defineSceneToWorldCameraGeometry.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineSceneToWorldCameraGeometry.m).
+The fixed geometry between the Pupil Labs Neon scene camera and the world
+camera, which the spectacle frame holds in a fixed relation.
+`mapGazeToWorldCamera.m` and `rig_gaze_mapping.py` (pipeline stage
+`map_gaze_to_world`) use it to map Neon gaze into the world camera without
+image matching:
+
+    w = C(R · normalize(s − q·b))   (+ a per-recording seating offset)
+
+Here `s` is the Neon gaze ray and `q` the inverse distance of the gazed point,
+estimated per fixation from eye vergence. The frame is the Neon scene camera:
+x right, y down, z forward. Variables:
+
+- `lensOffsetMm` (`b`): the effective world-camera lens position relative
+  to the Neon scene lens, (0, −18.0, +8.8) mm (version 2).
+  - **Direction** from the dimensioned drawings in
+    [`data/dualCameraGeometry/`](../data/dualCameraGeometry/): 16.1 mm
+    forward and 19.4 mm up along the temple arms. The Neon camera may sit at
+    an angle to the frame, so the offset is rotated into the Neon frame by
+    the Neon camera's pitch, taken as the drawn world-camera pitch (22.0°)
+    minus the fitted relative pitch (8.4°), giving 13.6°. Unscaled, this is
+    `lensOffsetDrawnMm`, (0, −22.6, +11.1) mm.
+  - **Length** from the AprilTag that opens every recording, measured in
+    [`aprilTagParallax.mat`](#apriltagparallaxmat). Distant features (scene
+    elevation > 25°, within 1.5° of their median offset, at least 30) give
+    the housing's seating; the tag's elevation offset minus theirs is the
+    parallax at the tag, whose distance is the tag size
+    ([`aprilTagSize.mat`](#apriltagsizemat), 127 mm) over its angular size.
+    The measured parallax is about 0.8 of what the drawn offset predicts,
+    so `lensOffsetScale` = 0.796: the mean ratio over every usable hold, the
+    central tendency of the empirical measurements (FLIC_0020, 0042 and
+    1047 walkOutdoor: 0.84, 0.82, 0.74). The ratios are recomputed from the
+    stored rays against the current `R` and `C`, and the scale and `R`, `C`
+    are refitted in turn until the scale settles. `tagFitSummary` lists each
+    measured recording with its status; a hold without a tag measurement or
+    with too few distant features (FLIC_1044: none above 25°) is left out,
+    so the scale comes from the others. If no hold is usable the generator
+    stops with an error rather than use the drawn length. The ratio depends
+    somewhat on which features count as distant (about 0.1 lower if nearer
+    trees are included), so it is a property of this method as much as of
+    the rig. Why the effective offset is shorter than drawn is not known; the
+    cameras' projection centres may sit away from the drawn aperture marks.
+  - `lensOffsetSource` describes both.
+- `rotation` (`R`): scene → world, 11.7°. It is fitted by Kabsch on Neon
+  fixations pooled over `fitRecordings` (walkOutdoor of FLIC_0028, 0042, 0051,
+  1044 and 1047). The egocentric mapper's gaze is the target and depth comes
+  from vergence. Fixations far from the fit (mapper failures) are rejected.
+- `correctionAz`, `correctionEl` (`C`): coefficients (degrees) of
+  `[1 az el az² az·el el²]` added to the rotated ray's azimuth and elevation.
+  They are Huber-robust, and absorb a ~3% elevation-scale difference between
+  the two cameras' calibrations.
+- `fitSummary`: fit statistics, including the leave-one-recording-out
+  rotation change (0.06–0.61°) and the residual robust SD.
+- `priorInverseDistanceOutdoorD` (0.2 1/m): used only within this fit, to
+  set the vergence of the walkOutdoor recordings it pools (their median
+  fixation is put at this depth). The pipeline does not use it: each
+  recording's vergence is calibrated at its own AprilTag hold, with
+  `vergenceBiasPrior.mat` as the fallback.
+- `seatingOffsetFlagDeg` (1°): the per-recording housing seating offset above
+  which a recording is flagged.
+- `geometryVersion`: stored with every mapped recording.
+
+**Sideways angle.** The world camera's angular origin
+(`cameraToVisualAngles.mat`, which is centred on the fisheye distortion centre)
+lies 8° to the side of the Neon axis. The flat-field (vignetting) centre of
+`flatFieldingFunction.mat` is at azimuth −7.6°, where Neon straight-ahead
+falls. This fits a lens tilted or decentred relative to the sensor, with the
+housing aligned with the Neon camera.
+
+World pixels are one-based. To regenerate the file, run
+`defineSceneToWorldCameraGeometry` (it reads the recordings' HDF5 files
+read-only, and `aprilTagParallax.mat`; a few seconds). `rig_gaze_mapping.fit_geometry`
+is the Python check of the same fit; from the same `aprilTagParallax.mat` the
+two agree to about 1e-14. Mapping with the file agrees to 2e-13 px.

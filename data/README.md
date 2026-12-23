@@ -122,6 +122,23 @@ This calls [`analyze_camera_linearity_data.m`](../code/analyzeRadCal/matlabCode/
 
 Raw data location: `FLIC_admin/Equipment/ArduCam B0392 IMX219 Wide Angle M12/radiometricCorrectionRGB`
 
+## `aprilTagSpecs/`
+
+Specifications of the AprilTag (tag36h11, ID 10) held at the end of a tape
+measure at the start of every recording: the printed tag set, the lab's
+instructions for making the tag board, and the fixation mark on its back.
+The tag's black square is 127 mm, which `defineAprilTagSize.m` records in
+`derived/aprilTagSize.mat`. Details are in the README within this directory.
+
+## `dualCameraGeometry/`
+
+Dimensioned CAD drawings of the spectacle frame, Neon module and
+world-camera housing. They give the world-camera lens position relative to
+the Neon scene-camera lens (16.1 mm forward, 19.4 mm up), which
+`defineSceneToWorldCameraGeometry.m` uses for
+`derived/sceneToWorldCameraGeometry.mat`. Details are in the README within
+this directory.
+
 ## `fisheyeLensCalibration/`
 
 Directory that contains the images and "session file" used by the matlab camera calibration app to derive the intrinsics for the world camera lens. Additional details available in the readme file within this directory.
