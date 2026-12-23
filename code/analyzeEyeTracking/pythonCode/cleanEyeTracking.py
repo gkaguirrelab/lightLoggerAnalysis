@@ -728,6 +728,8 @@ def clean_eye_data(
     ocr_rolloff_hz: float = 15.0,
     plot_output_path: str | pathlib.Path | None = None,
     imu_time_correction: pd.DataFrame | np.ndarray | None = None,
+    gaze_file: str = "alternative_camera_gaze.csv",
+    gaze_censor_ns: np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     """Clean eye and gaze measurements and put them on the same timeline.
 
@@ -742,7 +744,7 @@ def clean_eye_data(
             Folder containing 3d_eye_states.csv, blinks.csv, and optionally imu.csv.
 
         processing_neon_path (str | pathlib.Path):
-            Folder containing alternative_camera_gaze.csv.
+            Folder containing the world-camera gaze file (gaze_file).
 
         verbose (bool):
             Display the seven-panel raw/cleaned comparison figure when True.
@@ -880,6 +882,19 @@ def clean_eye_data(
         plot_output_path (str | pathlib.Path | None):
             Save the comparison PDF here when provided. None does not save a
             plot. Saving is independent of verbose.
+
+        gaze_file (str):
+            World-camera gaze CSV in processing_neon_path, with columns
+            "timestamp [ns]", "gaze x [px]" and "gaze y [px]":
+            alternative_camera_gaze.csv (egocentric mapper, the default) or
+            rig_camera_gaze.csv (rig geometry, rig_gaze_mapping.py). Its
+            timestamps set the cleaned timeline.
+
+        gaze_censor_ns (np.ndarray | None):
+            Neon timestamps (ns) of gaze samples to treat as invalid, like
+            gaze outside the image: set to missing before gaze is filled.
+            For example, samples where the two eyes' gaze disagree. None
+            censors nothing.
 
     Returns:
         The cleaned DataFrame and a dictionary of the settings used. The first
@@ -1021,7 +1036,7 @@ def clean_eye_data(
     )
 
     gaze_dataframe: pd.DataFrame = pd.read_csv(
-        pathlib.Path(processing_neon_path) / "alternative_camera_gaze.csv",
+        pathlib.Path(processing_neon_path) / gaze_file,
         usecols=list(gaze_columns), dtype={"timestamp [ns]": np.int64}, float_precision="round_trip",
     )
 
@@ -1057,6 +1072,15 @@ def clean_eye_data(
         | (bounded_gaze[:, 1] > gaze_y_upper_bound)
     )
     bounded_gaze[invalid_gaze_pos_mask] = np.nan
+
+
+    # Treat requested samples (for example, binocular disagreement) the same way.
+    gaze_censor_mask: np.ndarray = np.zeros(len(bounded_gaze), dtype=bool)
+    if gaze_censor_ns is not None:
+        gaze_censor_mask = np.isin(
+            gaze_dataframe["timestamp [ns]"].to_numpy(), np.asarray(gaze_censor_ns, dtype=np.int64)
+        )
+        bounded_gaze[gaze_censor_mask] = np.nan
 
 
     # Extract the sensor timelines after filtering gaze positions.
@@ -1504,6 +1528,8 @@ def clean_eye_data(
         "ap_return_win_s": ap_return_win_s,
         "ap_return_tol_mm": ap_return_tol_mm,
         "sampling_frequency_hz": sampling_frequency,
+        "gaze_file": gaze_file,
+        "gaze_censored_samples": int(gaze_censor_mask[valid_gaze_timestamp_mask].sum()),
         "date_generated": datetime.now(timezone.utc).isoformat(),
         "date_settings_changed": None,
     }

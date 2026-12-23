@@ -53,6 +53,18 @@
 % Use the per-sample difference, not offsetScene.fitFun: the fit is a
 % function of time on the common clock, and evaluating it on another time
 % origin misplaces the drift.
+%
+% Gaze source (section 1)
+% -------------------------------------------------------------------------
+% params.gaze_source picks the world-camera gaze that is cleaned:
+% 'rig' (the default) reads rig_camera_gaze.csv, gaze mapped from the fixed
+% rig geometry (mapGazeToWorldCamera.m, rig_gaze_mapping.py); 'mapper'
+% reads alternative_camera_gaze.csv (egocentric video mapper). Both files have
+% the same timestamps, so the cleaned timeline is the same either way. With
+% params.censor_binocular_disagreement true, samples flagged in
+% rig_camera_gaze.csv as "binocular disagreement" are treated like gaze
+% outside the image (section 3). The Python pipeline also writes the other
+% source's cleaned gaze and the rig flags; this script cleans one source.
 
 % 0. Analysis Parameters, Thresholds, and Sensor Dimensions
 % -------------------------------------------------------------------------
@@ -120,6 +132,10 @@ params.ocr_rolloff_hz   = 15.0; % Low-pass corner of dynamic term [Hz]
 % IMU clock correction (see the header)
 params.imu_time_correction_file = 'imu_time_correction.csv';
 
+% World-camera gaze source (see the header): 'mapper' or 'rig'
+params.gaze_source = 'rig';
+params.censor_binocular_disagreement = false;
+
 % =========================================================================
 % 1. Load Data Files
 % =========================================================================
@@ -127,9 +143,25 @@ opts = detectImportOptions('3d_eye_states.csv');
 opts.VariableNamingRule = 'preserve';
 eye_data = readtable('3d_eye_states.csv', opts);
 
-opts_gaze = detectImportOptions('alternative_camera_gaze.csv');
+switch params.gaze_source
+    case 'mapper'
+        gaze_file = 'alternative_camera_gaze.csv';
+    case 'rig'
+        gaze_file = 'rig_camera_gaze.csv';
+    otherwise
+        error('processEyeData:gazeSource', 'params.gaze_source must be ''mapper'' or ''rig''');
+end
+opts_gaze = detectImportOptions(gaze_file);
 opts_gaze.VariableNamingRule = 'preserve';
-gaze_data = readtable('alternative_camera_gaze.csv', opts_gaze);
+gaze_data = readtable(gaze_file, opts_gaze);
+
+gaze_censor_ns = zeros(0, 1);
+if params.censor_binocular_disagreement
+    opts_rig = detectImportOptions('rig_camera_gaze.csv');
+    opts_rig.VariableNamingRule = 'preserve';
+    rig_data = readtable('rig_camera_gaze.csv', opts_rig);
+    gaze_censor_ns = rig_data.("timestamp [ns]")(rig_data.("binocular disagreement") > 0);
+end
 
 opts_blinks = detectImportOptions('blinks.csv');
 opts_blinks.VariableNamingRule = 'preserve';
@@ -190,6 +222,11 @@ gaze_x = gaze_x_raw;
 gaze_y = gaze_y_raw;
 gaze_x(is_gaze_oob) = NaN;
 gaze_y(is_gaze_oob) = NaN;
+
+% Treat censored samples (binocular disagreement) the same way
+is_gaze_censored = ismember(t_ns, gaze_censor_ns);
+gaze_x(is_gaze_censored) = NaN;
+gaze_y(is_gaze_censored) = NaN;
 
 % =========================================================================
 % 4. Physiological Validity Bounds & Raw Snapshot

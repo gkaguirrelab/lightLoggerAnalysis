@@ -74,6 +74,7 @@ import sensors_utility
 import ms_util
 import video_io 
 import align_sensors
+import rig_gaze_mapping
 import spd_util
 import world_util
 import cleanEyeTracking
@@ -97,6 +98,8 @@ def process_subjects(
     n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
     anti_alias_sigma_deg: float=world_util.WORLD_ANTI_ALIAS_SIGMA_DEG,
+    gaze_source: Literal["mapper", "rig"]="rig",
+    censor_binocular_disagreement: bool=False,
 ) -> None:
     """Run the notebook's processing stages through world/MS transformation.
 
@@ -114,7 +117,7 @@ def process_subjects(
             Skip pairs take precedence; neither input dictionary is modified.
         overwrite_existing: Per-stage overwrite flags keyed by function name:
             generate_world_videos, generate_egocentric_mapper_results,
-            clean_eye_data, run_transformation_pipeline,
+            map_gaze_to_world, clean_eye_data, run_transformation_pipeline,
             generate_intermediate_hdf5, and populate_FLIC_data.
             Missing keys and False values preserve existing outputs for that
             stage. None defaults to False for every stage. If an intermediate
@@ -129,6 +132,11 @@ def process_subjects(
         demosaic_n_workers: Number of workers for world-frame demosaicing.
         anti_alias_sigma_deg: Gaussian low-pass (degrees) applied to the camera
             frames before foveation; 0 disables it.
+        gaze_source: World-camera gaze that cleaning uses: "rig" (rig geometry,
+            map_gaze_to_world; the default) or "mapper" (egocentric mapper).
+            Both are kept.
+        censor_binocular_disagreement: Remove gaze samples where the two eyes
+            disagree (rig mapping flag) before filling; see clean_eye_data.
 
     Returns:
         None.
@@ -281,6 +289,28 @@ def process_subjects(
                         continue
             
 
+                if rebuild_intermediate or overwrite_existing.get("map_gaze_to_world", False):
+                    # Map Neon gaze into the world camera from the rig geometry.
+                    if verbose:
+                        tqdm.write(f"{label} | Mapping gaze by rig geometry")
+
+                    try:
+                        map_gaze_to_world(
+                            src_dir=raw_dir,
+                            dst_dir=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("map_gaze_to_world", False),
+                            verbose=verbose,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | map_gaze_to_world failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
                 if rebuild_intermediate or overwrite_existing.get("clean_eye_data", False):
                     # Clean the eye measurements and mapped gaze for each recording.
                     if verbose:
@@ -294,6 +324,8 @@ def process_subjects(
                             overwrite_existing=overwrite_existing.get("clean_eye_data", False),
                             verbose=verbose,
                             save_comparison_plot=False,
+                            gaze_source=gaze_source,
+                            censor_binocular_disagreement=censor_binocular_disagreement,
                         )
                     except Exception as error:
                         traceback.print_exc()
@@ -365,6 +397,8 @@ def process_activities(
     n_workers: int=world_util.WORLD_IMPUTATION_WORKERS,
     demosaic_n_workers: int=world_util.WORLD_DEMOSAIC_WORKERS,
     anti_alias_sigma_deg: float=world_util.WORLD_ANTI_ALIAS_SIGMA_DEG,
+    gaze_source: Literal["mapper", "rig"]="rig",
+    censor_binocular_disagreement: bool=False,
 ) -> None:
     """Run the notebook's processing stages through world/MS transformation.
 
@@ -382,7 +416,7 @@ def process_activities(
             Skip pairs take precedence; neither input dictionary is modified.
         overwrite_existing: Per-stage overwrite flags keyed by function name:
             generate_world_videos, generate_egocentric_mapper_results,
-            clean_eye_data, run_transformation_pipeline,
+            map_gaze_to_world, clean_eye_data, run_transformation_pipeline,
             generate_intermediate_hdf5, and populate_FLIC_data.
             Missing keys and False values preserve existing outputs for that
             stage. None defaults to False for every stage. If an intermediate
@@ -397,6 +431,11 @@ def process_activities(
         demosaic_n_workers: Number of workers for world-frame demosaicing.
         anti_alias_sigma_deg: Gaussian low-pass (degrees) applied to the camera
             frames before foveation; 0 disables it.
+        gaze_source: World-camera gaze that cleaning uses: "rig" (rig geometry,
+            map_gaze_to_world; the default) or "mapper" (egocentric mapper).
+            Both are kept.
+        censor_binocular_disagreement: Remove gaze samples where the two eyes
+            disagree (rig mapping flag) before filling; see clean_eye_data.
 
     Returns:
         None.
@@ -549,6 +588,28 @@ def process_activities(
                         continue
 
 
+                if rebuild_intermediate or overwrite_existing.get("map_gaze_to_world", False):
+                    # Map Neon gaze into the world camera from the rig geometry.
+                    if verbose:
+                        tqdm.write(f"{label} | Mapping gaze by rig geometry")
+
+                    try:
+                        map_gaze_to_world(
+                            src_dir=raw_dir,
+                            dst_dir=processing_dir,
+                            subjects_and_activities_to_process=subject_and_activity,
+                            overwrite_existing=overwrite_existing.get("map_gaze_to_world", False),
+                            verbose=verbose,
+                        )
+                    except Exception as error:
+                        traceback.print_exc()
+                        warnings.warn(
+                            f"{label} | map_gaze_to_world failed: {error}. Skipping the remaining stages for this activity.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+
                 if rebuild_intermediate or overwrite_existing.get("clean_eye_data", False):
                     # Clean the eye measurements and mapped gaze for each recording.
                     if verbose:
@@ -562,6 +623,8 @@ def process_activities(
                             overwrite_existing=overwrite_existing.get("clean_eye_data", False),
                             verbose=verbose,
                             save_comparison_plot=False,
+                            gaze_source=gaze_source,
+                            censor_binocular_disagreement=censor_binocular_disagreement,
                         )
                     except Exception as error:
                         traceback.print_exc()
@@ -2103,6 +2166,8 @@ def generate_intermediate_hdf5(processing_dir: str,
         │   ├── alternativeCameraFixations
         │   ├── neonOpticFlow
         │   └── alternativeOpticFlow
+        ├── rigGazeMapping/  (when map_gaze_to_world ran)
+        │   └── worldGaze    (rows match egocentricMapper/alternativeCameraGaze)
         └── metadata/
             ├── timestampAlignment/
             │   ├── worldTimeS, sceneTimeS, imuTimeS
@@ -2119,7 +2184,8 @@ def generate_intermediate_hdf5(processing_dir: str,
             ├── GKA/
             │   ├── config/
             │   └── worldVideo/  {timestampS, agcSettings/}
-            └── Neon/eyeCleaning/
+            ├── Neon/eyeCleaning/
+            └── rigGazeMapping/  (seating offset, vergence bias and weight, geometry version)
 
     Notes:
         Write intermediate.hdf5 with completed=False. Set the
@@ -2372,6 +2438,14 @@ def _generate_intermediate_hdf5_files(
                         cleaning_settings = pickle.load(metadata_file)
                     sensors_utility._write_hdf5_metadata(metadata_cleaning_group, cleaning_settings)
 
+                    # Save the rig gaze mapping's per-recording calibration, when it ran.
+                    rig_metadata_path: pathlib.Path = mapper_data_dir / "rig_gaze_mapping_metadata.pkl"
+                    rig_gaze_path: pathlib.Path = mapper_data_dir / "rig_camera_gaze.csv"
+                    if rig_gaze_path.is_file():
+                        with rig_metadata_path.open("rb") as metadata_file:
+                            rig_settings: dict = pickle.load(metadata_file)
+                        sensors_utility._write_hdf5_metadata(metadata_group.create_group("rigGazeMapping"), rig_settings)
+
                     # Then, let's make the data groups, such as GKA and Neon
                     # Create groups and arrays for GKA data first
                     gka_group: h5py.Group = intermediate_output.create_group("GKA")
@@ -2385,6 +2459,11 @@ def _generate_intermediate_hdf5_files(
 
                     # Create the group for the egocentric mapper outputs
                     egocentric_mapper_group: h5py.Group = intermediate_output.create_group("egocentricMapper")
+
+                    # Gaze mapped by the rig geometry has the same rows as alternativeCameraGaze.
+                    rig_gaze_group: h5py.Group | None = (
+                        intermediate_output.create_group("rigGazeMapping") if rig_gaze_path.is_file() else None
+                    )
 
                     # Load the MS channel readings in the same chunk order as the aligned timestamps.
                     ms_data, _ = ms_util.ms_data_from_chunks(str(timestamp_paths["gka"]["ms"]), verbose=verbose)
@@ -2407,6 +2486,8 @@ def _generate_intermediate_hdf5_files(
                     ):
                         csv_path: pathlib.Path = mapper_data_dir / f"{name}.csv"
                         tables.append((csv_path, egocentric_mapper_group, sensors_utility.string_to_hdf5_field_name(name)))
+                    if rig_gaze_group is not None:
+                        tables.append((rig_gaze_path, rig_gaze_group, "worldGaze"))
 
                     # Create the IMU and eye data groups relative to /Neon.
                     for source, name, group_path in (
@@ -2434,7 +2515,7 @@ def _generate_intermediate_hdf5_files(
                     # Save the mapper and Neon tables in the same format.
                     for csv_path, group, dataset_name in tables:
                         table: pd.DataFrame = pd.read_csv(csv_path)
-                        if group != egocentric_mapper_group:
+                        if group not in (egocentric_mapper_group, rig_gaze_group):
                             if len(table) != len(group["commonTUncorrected"]):
                                 raise ValueError(f"Row count in {csv_path} does not match its aligned timestamps")
 
@@ -2801,13 +2882,165 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                 )
 
 
+def map_gaze_to_world(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+                      dst_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+                      overwrite_existing: bool=False,
+                      subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
+                      subjects_and_activities_to_process: dict[int, set[str]] | None=None,
+                      verbose: bool=True,
+                      geometry_path: str | pathlib.Path=rig_gaze_mapping.GEOMETRY_PATH,
+                      vergence_prior_path: str | pathlib.Path=rig_gaze_mapping.VERGENCE_PRIOR_PATH,
+                      ) -> None:
+    """Map Neon gaze into the world camera from the rig geometry, for each recording.
+
+    Runs after generate_egocentric_mapper_results and before clean_eye_data.
+    Uses the Neon export (gaze.csv, 3d_eye_states.csv, the scene video and
+    world_timestamps.csv), the mapper's alternative_camera_gaze.csv and
+    derived/sceneToWorldCameraGeometry.mat; see rig_gaze_mapping.map_recording
+    for the method. Each recording is mapped from its own files and the
+    derived files only.
+
+    Args:
+        src_dir: Raw experiment directory containing the Neon recordings.
+        dst_dir: Directory containing the mapper results (the processing directory).
+        overwrite_existing: Remap recordings whose outputs already exist.
+        subjects_and_activities_to_skip: Subject IDs mapped to activities to exclude.
+        subjects_and_activities_to_process: Subject IDs mapped to activities to map.
+            None selects all subjects and activities from the experiment spreadsheets.
+        verbose: Show progress.
+        geometry_path: Rig constants (derived/sceneToWorldCameraGeometry.mat).
+        vergence_prior_path: The population's vergence bias, the fallback
+            (derived/vergenceBiasPrior.mat).
+
+    Returns:
+        None. Writes under
+        dst_dir/FLIC_<four-digit ID>/<activity>/<recording_number>/egocentricMapperOutput/:
+
+            rig_camera_gaze.csv             One row per row of alternative_camera_gaze.csv:
+                                            timestamp [ns], gaze x/y [px] (one-based world
+                                            pixels), azimuth/elevation [deg], inverse distance
+                                            [1/m], fixation id, and the quality flags
+                                            binocular disagreement, mapper disagreement and
+                                            outside image.
+            rig_gaze_mapping_metadata.pkl   Per-recording calibration (seating offset,
+                                            vergence bias and weight, ...) and the geometry
+                                            version.
+
+    Notes:
+        Depth comes from eye vergence. Its bias (the vergence at infinity) is
+        calibrated at the recording's opening AprilTag hold, found in the
+        scene video (rig_gaze_mapping.detect_tag_frames). If the tag is not
+        found or not fixated, the bias is the population's value from
+        derived/vergenceBiasPrior.mat, capped so the recording's farthest
+        fixations are no farther than infinity (any activity), with a
+        warning; the metadata records which (vergence_bias_source, tag_status).
+    """
+    subjects_and_activities_to_process = _get_desired_subjects_and_activities(
+        subjects_and_activities_to_process, subjects_and_activities_to_skip
+    )
+    for directory in (src_dir, dst_dir):
+        if not os.path.exists(directory):
+            raise FileNotFoundError(f"Directory does not exist: {directory}")
+        if not os.path.isdir(directory):
+            raise NotADirectoryError(f"Expected a directory: {directory}")
+
+    geometry: rig_gaze_mapping.RigGeometry = rig_gaze_mapping.load_geometry(geometry_path)
+    population_vergence_bias_deg: float = rig_gaze_mapping.load_vergence_bias_prior(vergence_prior_path)
+    pixels: rig_gaze_mapping.WorldPixels = rig_gaze_mapping.WorldPixels()
+
+    subject_paths: list[str] = natsorted([
+        subject_path
+        for subject_name in os.listdir(src_dir)
+        if re.fullmatch(r"FLIC_\d+", subject_name)
+        and os.path.isdir(subject_path := os.path.join(src_dir, subject_name))
+        and _extract_num_from_id(subject_name) in subjects_and_activities_to_process
+    ])
+    assert len(subject_paths) > 0, f"No subject directories found in: {src_dir}"
+
+    for subject_path in tqdm(subject_paths, desc="Processing Subjects", leave=True, disable=not verbose):
+        subject_id: str = os.path.basename(subject_path)
+        subject_label: str = f"FLIC_{_extract_num_from_id(subject_id):04d}"
+        activities: list[str] = sorted(
+            activity for activity in subjects_and_activities_to_process[_extract_num_from_id(subject_id)]
+            if os.path.isdir(os.path.join(subject_path, activity))
+        )
+        for activity_name in tqdm(activities, desc="Processing Activities", leave=False, disable=not verbose):
+            neon_dir: str = os.path.join(subject_path, activity_name, "Neon")
+            assert os.path.isdir(neon_dir), f"Problem with: {neon_dir}"
+            recording_numbers: list[str] = natsorted([
+                filename for filename in os.listdir(neon_dir)
+                if filename.isdigit() and os.path.isdir(os.path.join(neon_dir, filename))
+            ])
+            assert len(recording_numbers) > 0, f"No numerical recording directories found in: {neon_dir}"
+
+            for recording_number in recording_numbers:
+                mapper_dir: str = os.path.join(dst_dir, subject_label, activity_name,
+                                               recording_number, "egocentricMapperOutput")
+                output_path: str = os.path.join(mapper_dir, "rig_camera_gaze.csv")
+                metadata_path: str = os.path.join(mapper_dir, "rig_gaze_mapping_metadata.pkl")
+                if not overwrite_existing and os.path.isfile(output_path) and os.path.isfile(metadata_path):
+                    continue
+
+                raw_recording: str = os.path.join(neon_dir, recording_number, "timeseries_and_video_export")
+                export_directories: list[str] = [
+                    root for root, _, filenames in os.walk(raw_recording)
+                    if "3d_eye_states.csv" in filenames
+                ]
+                assert len(export_directories) == 1, (
+                    f"Expected exactly one 3d_eye_states.csv beneath {raw_recording}; "
+                    f"found {export_directories}"
+                )
+                raw_neon_path: pathlib.Path = pathlib.Path(export_directories[0])
+                scene_videos: list[pathlib.Path] = [
+                    path for path in raw_neon_path.iterdir() if path.is_file() and path.suffix.lower() == ".mp4"
+                ]
+                assert len(scene_videos) == 1, f"Expected one scene video in {raw_neon_path}, found {scene_videos}"
+
+                if verbose:
+                    print(f"Mapping gaze by rig geometry {subject_label}/{activity_name}/{recording_number}: {output_path}")
+
+                # The opening AprilTag hold calibrates this recording's vergence.
+                tag_frames: dict = rig_gaze_mapping.detect_tag_frames(
+                    rig_gaze_mapping.video_frames(scene_videos[0]),
+                    pd.read_csv(raw_neon_path / "world_timestamps.csv")["timestamp [ns]"].to_numpy(np.int64),
+                )
+                rig_gaze, rig_metadata = rig_gaze_mapping.map_recording(
+                    pd.read_csv(raw_neon_path / "gaze.csv"),
+                    pd.read_csv(raw_neon_path / "3d_eye_states.csv"),
+                    pd.read_csv(os.path.join(mapper_dir, "alternative_camera_gaze.csv")),
+                    geometry, pixels=pixels, tag_frames=tag_frames,
+                    fallback_vergence_bias_deg=population_vergence_bias_deg,
+                )
+                if rig_metadata["vergence_bias_source"] != "tag hold":
+                    warnings.warn(
+                        f"{subject_label}/{activity_name}/{recording_number}: AprilTag hold unusable "
+                        f"({rig_metadata['tag_status']}); vergence bias {rig_metadata['vergence_bias_deg']:+.2f} deg "
+                        f"from the {rig_metadata['vergence_bias_source']}.",
+                        RuntimeWarning, stacklevel=2,
+                    )
+                if rig_metadata["seating_flag"]:
+                    warnings.warn(
+                        f"{subject_label}/{activity_name}/{recording_number}: housing seating offset "
+                        f"({rig_metadata['seating_offset_az_deg']:+.2f}, {rig_metadata['seating_offset_el_deg']:+.2f}) deg "
+                        f"exceeds {geometry.seating_offset_flag_deg} deg.",
+                        RuntimeWarning, stacklevel=2,
+                    )
+                rig_metadata["date_generated"] = datetime.now().isoformat()
+                rig_gaze.to_csv(output_path, index=False)
+                with open(metadata_path, "wb") as metadata_file:
+                    pickle.dump(rig_metadata, metadata_file)
+    return
+
+
 def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
                    dst_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                    overwrite_existing: bool=False,
                    subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
                    subjects_and_activities_to_process: dict[int, set[str]] | None=None,
                    verbose: bool=True,
-                   save_comparison_plot: bool | None=None
+                   save_comparison_plot: bool | None=None,
+                   gaze_source: Literal["mapper", "rig"]="rig",
+                   censor_binocular_disagreement: bool=False,
                    ) -> None:
     """Clean and save eye measurements and mapped gaze for each selected Neon recording.
 
@@ -2821,6 +3054,13 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
             None selects all subjects and activities from the experiment spreadsheets.
         verbose: Show subject and activity progress and the raw/cleaned comparison plot.
         save_comparison_plot: Save the comparison as a PDF. None follows verbose.
+        gaze_source: World-camera gaze that "gaze x/y [px]" is cleaned from:
+            "rig" (rig geometry, rig_camera_gaze.csv from map_gaze_to_world;
+            the default) or "mapper" (egocentric mapper,
+            alternative_camera_gaze.csv).
+        censor_binocular_disagreement: Treat samples flagged in
+            rig_camera_gaze.csv as binocular disagreement like gaze outside the
+            image (missing, then filled). Needs rig_camera_gaze.csv.
 
     Returns:
         None. Writes the following files under
@@ -2828,6 +3068,13 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
 
             cleaned_eye_data.csv      Elapsed time [s], original Neon timestamp [ns],
                                       cleaned pupil, eyelid, and mapped gaze measurements.
+                                      When rig_camera_gaze.csv exists, also the cleaned
+                                      gaze of both sources ("mapper gaze x/y [px]",
+                                      "rig gaze x/y [px]") and the rig mapping's quality
+                                      flags (binocular disagreement, mapper disagreement,
+                                      outside image). Both sources share the mapper's
+                                      timestamps, so the timeline does not depend on
+                                      gaze_source.
             eye_cleaning_metadata.pkl Settings used to clean this recording.
             eye_cleaned_vs_raw.pdf    Raw and cleaned measurements, when requested.
 
@@ -2954,17 +3201,55 @@ def clean_eye_data(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideo
                         f"{recording_number}: {output_path}"
                     )
 
+                # The rig mapping, when present, supplies a second gaze and quality flags.
+                rig_path: str = os.path.join(mapper_dir, "rig_camera_gaze.csv")
+                has_rig: bool = os.path.isfile(rig_path)
+                if (gaze_source == "rig" or censor_binocular_disagreement) and not has_rig:
+                    raise FileNotFoundError(f"{rig_path} is needed for gaze_source='rig' or censoring; run map_gaze_to_world")
+                rig_gaze: pd.DataFrame | None = (
+                    pd.read_csv(rig_path, dtype={"timestamp [ns]": np.int64}, float_precision="round_trip")
+                    if has_rig else None
+                )
+                gaze_censor_ns: np.ndarray | None = None
+                if censor_binocular_disagreement:
+                    gaze_censor_ns = rig_gaze.loc[rig_gaze["binocular disagreement"] > 0, "timestamp [ns]"].to_numpy()
+                gaze_files: dict[str, str] = {"mapper": "alternative_camera_gaze.csv", "rig": "rig_camera_gaze.csv"}
+
                 # Clean the data 
                 cleaned_data, cleaning_metadata = cleanEyeTracking.clean_eye_data(
                     raw_neon_path, mapper_dir,
                     verbose=verbose,
                     plot_output_path=plot_path if save_comparison_plot else None,
+                    gaze_file=gaze_files[gaze_source],
+                    gaze_censor_ns=gaze_censor_ns,
                 )
                 # Silent batch runs do not retain the in-memory comparison.
                 # The browser keeps its own figure alive for interactive use.
                 if not verbose:
                     plt.close(plt.gcf())
-                
+                cleaning_metadata["gaze_source"] = gaze_source
+                cleaning_metadata["censor_binocular_disagreement"] = censor_binocular_disagreement
+
+                if has_rig:
+                    # Clean the other gaze the same way and keep both, plus the flags.
+                    other_source: str = "rig" if gaze_source == "mapper" else "mapper"
+                    other_data, _ = cleanEyeTracking.clean_eye_data(
+                        raw_neon_path, mapper_dir, verbose=False, plot_output_path=None,
+                        gaze_file=gaze_files[other_source], gaze_censor_ns=gaze_censor_ns,
+                    )
+                    plt.close(plt.gcf())
+                    if not np.array_equal(other_data["timestamp [ns]"].to_numpy(), cleaned_data["timestamp [ns]"].to_numpy()):
+                        raise ValueError(f"Mapper and rig gaze give different cleaned timelines in {mapper_dir}")
+                    for source, table in ((gaze_source, cleaned_data), (other_source, other_data)):
+                        cleaned_data[f"{source} gaze x [px]"] = table["gaze x [px]"].to_numpy()
+                        cleaned_data[f"{source} gaze y [px]"] = table["gaze y [px]"].to_numpy()
+                    flags: pd.DataFrame = rig_gaze.set_index("timestamp [ns]").loc[
+                        cleaned_data["timestamp [ns]"].to_numpy(),
+                        ["binocular disagreement", "mapper disagreement", "outside image"],
+                    ]
+                    for column in flags.columns:
+                        cleaned_data[column] = flags[column].to_numpy()
+
                 cleaned_data.to_csv(output_path, index=False)
 
                 # Save the settings returned by this cleaning run beside its data.
