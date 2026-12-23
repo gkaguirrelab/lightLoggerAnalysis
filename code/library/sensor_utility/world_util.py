@@ -1090,6 +1090,12 @@ def _bayer_triangle_weights(
             # vertex. Test the signed areas before dividing so pixels on
             # an edge stay inside even at the last row or column.
             area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+            # Qhull can return a flat triangle (three collinear sites). It
+            # covers no area, and its sites lie on edges of real triangles,
+            # so skip it rather than divide by zero.
+            if area == 0:
+                continue
             for row in range(min(ay, by, cy), max(ay, by, cy) + 1):
                 for col in range(min(ax, bx, cx), max(ax, bx, cx) + 1):
                     area_a = (bx - col) * (cy - row) - (by - row) * (cx - col)
