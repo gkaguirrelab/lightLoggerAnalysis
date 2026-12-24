@@ -128,6 +128,9 @@ params.ocr_static_gain  = 0.1;  % Counter-roll gain for sustained head tilt
 params.ocr_dynamic_gain = 0.5;  % Counter-roll gain for dynamic head roll
 params.ocr_crossover_hz = 0.5;  % Corner frequency of complementary filters [Hz]
 params.ocr_rolloff_hz   = 15.0; % Low-pass corner of dynamic term [Hz]
+params.ocr_max_torsion_deg = 8.0; % Torsion is clipped at +/- this [deg]; about
+                                  % the range of reflexive (visually induced)
+                                  % torsion. Inf for no limit.
 
 % IMU clock correction (see the header)
 params.imu_time_correction_file = 'imu_time_correction.csv';
@@ -436,7 +439,8 @@ if has_imu && (params.ocr_static_gain ~= 0 || params.ocr_dynamic_gain ~= 0)
     [torsion_tu, torsion_series_deg] = counterRollTorsion( ...
         imu_t_sec, imu_roll_rate_degs, imu_roll_deg, ...
         params.ocr_static_gain, params.ocr_dynamic_gain, ...
-        params.ocr_crossover_hz, params.ocr_rolloff_hz);
+        params.ocr_crossover_hz, params.ocr_rolloff_hz, ...
+        params.ocr_max_torsion_deg);
 
     torsion_deg_final = interp1(torsion_tu, torsion_series_deg, t_sec, 'linear', NaN);
     torsion_deg_final(isnan(torsion_deg_final)) = 0; % samples outside IMU record
@@ -622,13 +626,14 @@ function [gx_out, gy_out] = imputeGazeHoldStep(gx, gy, blink_mask, aperture, max
 end
 
 function [tu, torsion] = counterRollTorsion(imuTimeS, rollRateDegS, rollDeg, ...
-    staticGain, dynamicGain, crossoverHz, rolloffHz)
+    staticGain, dynamicGain, crossoverHz, rolloffHz, maxTorsionDeg)
 % Two-term ocular counter-roll model on a uniform time grid:
 %   static  (otolith, gravity-referenced) : staticGain  * LP_c( rollDeg - median(rollDeg) )
 %   dynamic (semicircular canal; tVOR)    : dynamicGain * LP_r( HP_c( integral of roll rate ) )
 % LP_c and HP_c are complementary first-order filters with corner crossoverHz;
 % LP_r is first-order with corner rolloffHz. All filters are causal (bilinear
-% transform; base MATLAB filter()).
+% transform; base MATLAB filter()). The sum is clipped at +/- maxTorsionDeg,
+% the most counter-roll the eyes can plausibly produce.
     [t, iu] = unique(imuTimeS(:));
     rate = rollRateDegS(iu);
     ok = isfinite(t) & isfinite(rate);
@@ -656,6 +661,7 @@ function [tu, torsion] = counterRollTorsion(imuTimeS, rollRateDegS, rollDeg, ...
     end
 
     torsion = staticGain * static + dynamicGain * dynamic;
+    torsion = min(max(torsion, -maxTorsionDeg), maxTorsionDeg);
 end
 
 function [b, a] = firstOrder(fc, fs, type)

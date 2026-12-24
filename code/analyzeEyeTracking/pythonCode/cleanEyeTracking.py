@@ -604,11 +604,14 @@ def _counter_roll_torsion(
     crossover_hz: float,
     rolloff_hz: float,
     imu_time_correction: pd.DataFrame | np.ndarray | None = None,
+    max_torsion_deg: float = 8.0,
 ) -> np.ndarray:
     """Estimate ocular torsion in degrees at each retained gaze sample.
 
     Use the IMU roll angle for sustained head tilt and the integrated gyro
     for faster movements. Correct the IMU clock before filtering either signal.
+    Clip the result at +/- max_torsion_deg, the most counter-roll the eyes can
+    plausibly produce; large, fast head rolls would otherwise give more.
     """
 
     # Keep the gaze timeline intact even when the recording has no IMU.
@@ -675,8 +678,10 @@ def _counter_roll_torsion(
             b, a = butter(1, crossover_hz, fs=sampling_frequency)
             static, _ = lfilter(b, a, tilt, zi=[(b[1] - a[1]) * tilt[0]])
 
-    # Apply the two gains and use zero torsion outside the IMU recording.
+    # Apply the two gains, limit the result to a plausible counter-roll, and
+    # use zero torsion outside the IMU recording.
     torsion_deg: np.ndarray = static_gain * static + dynamic_gain * dynamic
+    torsion_deg = np.clip(torsion_deg, -max_torsion_deg, max_torsion_deg)
     return np.interp(gaze_time_s, uniform_time_s, torsion_deg, left=0, right=0)
 
 
@@ -726,6 +731,7 @@ def clean_eye_data(
     ocr_dynamic_gain: float = 0.5,
     ocr_crossover_hz: float = 0.5,
     ocr_rolloff_hz: float = 15.0,
+    ocr_max_torsion_deg: float = 8.0,
     plot_output_path: str | pathlib.Path | None = None,
     imu_time_correction: pd.DataFrame | np.ndarray | None = None,
     gaze_file: str = "alternative_camera_gaze.csv",
@@ -878,6 +884,11 @@ def clean_eye_data(
         ocr_crossover_hz, ocr_rolloff_hz (float):
             Frequency separating slow and fast roll, and the upper cutoff for
             the fast component, in Hz.
+
+        ocr_max_torsion_deg (float):
+            Largest torsion magnitude allowed, in degrees. Torsion beyond it is
+            clipped; 8 deg is about the range of reflexive (visually induced)
+            torsion. Use np.inf for no limit.
 
         plot_output_path (str | pathlib.Path | None):
             Save the comparison PDF here when provided. None does not save a
@@ -1462,6 +1473,7 @@ def clean_eye_data(
         pathlib.Path(raw_neon_path) / "imu.csv", valid_gaze_timestamps_ns,
         ocr_static_gain, ocr_dynamic_gain, ocr_crossover_hz, ocr_rolloff_hz,
         imu_time_correction=imu_time_correction,
+        max_torsion_deg=ocr_max_torsion_deg,
     )
 
     _plot_summary(
@@ -1502,6 +1514,7 @@ def clean_eye_data(
         "ocr_dynamic_gain": ocr_dynamic_gain,
         "ocr_crossover_hz": ocr_crossover_hz,
         "ocr_rolloff_hz": ocr_rolloff_hz,
+        "ocr_max_torsion_deg": ocr_max_torsion_deg,
         "max_general_gap_s": max_general_gap_s,
         "max_blink_gap_s": max_blink_gap_s,
         "min_inter_blink_s": min_inter_blink_s,

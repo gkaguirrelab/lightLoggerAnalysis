@@ -2089,6 +2089,7 @@ def _update_intermediate_torsion(neon_group: h5py.Group, imu_path: pathlib.Path,
         cleaning_settings["ocr_static_gain"], cleaning_settings["ocr_dynamic_gain"],
         cleaning_settings["ocr_crossover_hz"], cleaning_settings["ocr_rolloff_hz"],
         imu_time_correction=correction,
+        max_torsion_deg=cleaning_settings["ocr_max_torsion_deg"],
     )
 
 
