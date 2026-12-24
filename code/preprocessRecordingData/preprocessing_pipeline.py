@@ -1578,6 +1578,8 @@ def populate_FLIC_data(raw_dir_path: str,
         Subject, activity, recording, eyeData and playableVideos directories
         are created as needed. Raw measurements retain their filenames.
         The two videos are copied as NeonsceneVideo.mp4 and NeoneyeVideo.mp4.
+        The Neon info.json from the Pupil Cloud export (the folder holding
+        the eye data) is copied to the recording folder as info.json.
         Existing files are skipped individually unless overwrite_existing=True.
     """
 
@@ -1697,6 +1699,12 @@ def populate_FLIC_data(raw_dir_path: str,
                         f"found {eye_video_paths}"
                     )
 
+                # Get the Neon recording's info.json from the Pupil Cloud
+                # export that holds the eye data
+                info_json_path: str = os.path.join(export_directories[0], "info.json")
+                if not os.path.isfile(info_json_path):
+                    raise FileNotFoundError(f"Expected a Neon info.json in {export_directories[0]}")
+
                 # Assert that every eye-data file exists before transferring any
                 # files for this recording, including when outputs already exist.
                 for eye_data_path in eye_data_paths:
@@ -1735,6 +1743,11 @@ def populate_FLIC_data(raw_dir_path: str,
 
                     # Copy the file
                     shutil.copy2(video_path, destination_path)
+
+                # Copy the Neon info.json to the recording folder itself
+                destination_path = os.path.join(recording_dir, "info.json")
+                if not os.path.exists(destination_path) or overwrite_existing:
+                    shutil.copy2(info_json_path, destination_path)
 
     return
 
