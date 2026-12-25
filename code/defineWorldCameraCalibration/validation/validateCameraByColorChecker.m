@@ -313,8 +313,11 @@ for vv = 1:length(plotOrder)
     %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
     %% MEAN SCENE RADIANCE
     %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-    [meanSceneRadiance,meanSceneS,minispectIllumLux,minispecteMelEDI,fVal,fitErrors] = estimateJointRadianceSpectrum(minispectValue.AS, radianceMap);
-    meanSceneRadiance = SplineSpd(SToWls(meanSceneS), meanSceneRadiance, SToWls(commonS));
+    % Minispect-only estimate (the camera no longer enters the spectrum).
+    msEstimate = estimateMinispectRadianceSpectrum(double(minispectValue.AS(:)));
+    meanSceneS = msEstimate.S;
+    minispectIllumLux = msEstimate.lux; minispecteMelEDI = msEstimate.melEDI;
+    meanSceneRadiance = SplineSpd(SToWls(meanSceneS), msEstimate.radiance, SToWls(commonS));
 
 
     %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

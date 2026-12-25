@@ -302,3 +302,49 @@ World pixels are one-based. To regenerate the file, run
 read-only, and `aprilTagParallax.mat`; a few seconds). `rig_gaze_mapping.fit_geometry`
 is the Python check of the same fit; from the same `aprilTagParallax.mat` the
 two agree to about 1e-14. Mapping with the file agrees to 2e-13 px.
+
+## `ASM7341_spectralSensitivity_numeric.mat`
+
+Written by
+[`defineMinispectSensitivity.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineMinispectSensitivity.m)
+from `data/ASM7341_spectralSensitivity.mat` (a MATLAB table, which
+`scipy.io.loadmat` cannot read). `miniSpectWls` (801 x 1, 300–1100 nm) and
+`miniSpectT` (10 x 801, channels F1–F8, Clear, NIR, each scaled to a peak of
+1). This is the one copy of the curves used by the minispect weights, the
+MATLAB spectral estimate (through `minispectSensitivity.m`) and the Python
+estimate (`ms_util.py`).
+
+## `minispectRadianceWeights.mat`
+
+Written by
+[`defineMinispectRadianceWeights.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineMinispectRadianceWeights.m)
+(rewritten 25 Dec 2026). `weights` (1 x 10, F1–F8, Clear, NIR): log10 counts
+per W/m²/sr of integrated radiance through the peak-normalized
+sensitivities. Fitted on ND 0 only of
+`data/minispectRadianceCalibration/W2P2M2.mat` (the ND 1–3 reference spectra
+used stale filter transmittances and left F1 and F2 reading about 40% and
+20% low); NIR is set to the mean of the other nine ND 0 weights and is
+uncalibrated; F8 is corrected by its geometric-mean measured/predicted ratio
+in the ColorChecker scenes (the CombiLED sphere has almost no power above
+680 nm). Also holds `weightsND0`, the ColorChecker check, the in-place check
+against `data/AGCSettingsByNDF` (`agcCheckRatio`), and the spectral
+estimator's `relErr` and `saturationCount`. Plain variables, MAT v7, read by
+MATLAB and Python alike. The older `fitObj` format is gone.
+
+## `minispectSpectralPrior.mat`
+
+Written by
+[`defineMinispectSpectralPrior.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineMinispectSpectralPrior.m).
+Two-class Gaussian prior ("daylight", "electric") on field radiance spectra
+over 380–1100 nm in 5 nm steps: `mu` (145 x 2), `Sigma` (145 x 145 x 2), `wl`,
+`S`, the library settings and `sourceFiles`. Built from 20,000 library spectra
+per class (`makeMinispectSpectralLibrary.m`: Granada daylight, Houser,
+CIE A, fluorescent and incandescent illuminants; Krinov, Koivisto, Vrhel,
+Macbeth and Nickerson reflectances; Planck-based near-IR extension). Needs
+Psychtoolbox-3.0.19.16 on the path. Used by
+`estimateMinispectRadianceSpectrum.m` and `ms_util.py`.
+
+The processed files record the SHA-256 hashes of the weights and prior files
+they were made with (`GKA/MSProcessed` attributes `msWeightsHash`,
+`msPriorHash`); `sensors_utility.update_ms_processed` refits files whose
+hashes or `msProcessedVersion` differ from the current ones.

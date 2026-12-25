@@ -163,7 +163,7 @@ def process_subjects(
 
     World-video settings match the notebook (digital gain and missing-frame
     filling enabled; calibration corrections and debayering disabled). The
-    final transformation retains its world and joint MS processing. Set both
+    final transformation retains its world and MS processing. Set both
     worker counts to 1 for serial transformation.
     """
     # Default to preserving existing outputs for every stage.
@@ -462,7 +462,7 @@ def process_activities(
 
     World-video settings match the notebook (digital gain and missing-frame
     filling enabled; calibration corrections and debayering disabled). The
-    final transformation retains its world and joint MS processing. Set both
+    final transformation retains its world and MS processing. Set both
     worker counts to 1 for serial transformation.
     """
     # Default to preserving existing outputs for every stage.
@@ -2755,7 +2755,7 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                                 local_intermediate_dir: str | None=None,
                                 local_staging_dir: str | pathlib.Path | None=sensors_utility.DEFAULT_LOCAL_STAGING_DIR,
                                ) -> None:
-    """Run world reconstruction, then joint MS spectra, for each numbered recording.
+    """Run world reconstruction, then the MS spectra, for each numbered recording.
 
     Pair the raw GKA chunks in src_dir with the numbered intermediate.hdf5
     under data_dir/FLIC_<four-digit ID>/<activity>/<recording_number>.

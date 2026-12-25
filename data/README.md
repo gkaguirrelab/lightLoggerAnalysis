@@ -6,6 +6,15 @@ This directory contains calibration inputs, processed calibration measurements, 
 
 Spectral sensitivity functions for the first 10 channels of the "minispect" chip. These values were taken from the spreadsheet "AS7341_Filter_Templates.xlsx" which was supplied by the manufacturer. The values in this table correspond to Figures 18 and 19 of the white paper AMS Datasheet DS000504 "AS7341; 11-Channel Multi-Spectral Digital Sensor; v3-00 • 2020-Jun-25"
 
+## `minispectSpectralLibrary/daylightGranada.mat`
+
+The Granada skylight database (1,567 daylight spectra, 370–790 nm), copied
+from isetcam (`data/lights/daylight/daylightGranada.mat`, commit `b952a447`,
+27 Mar 2025, https://github.com/iset/isetcam) because Psychtoolbox does not
+include it. Used by `makeMinispectSpectralLibrary.m` for the daylight class
+of the minispect spectral prior. The other library spectra (Psychtoolbox
+`spd_*`/`sur_*` files) are loaded from Psychtoolbox-3.0.19.16 on the path.
+
 ## `agc_empirical_kernels.mat`
 
 The simulated temporal impulse response of the world-camera automatic gain

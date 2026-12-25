@@ -1,9 +1,11 @@
 """Utilities that operate on complete light-logger recordings."""
 
+import hashlib
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -843,84 +845,43 @@ def _process_raw_ms_helper(
     overwrite_existing: bool = False,
     verbose: bool = False,
     compression_level: int = 4,
-    base_alpha: float = ms_util.MS_JOINT_BASE_ALPHA,
-    reference_intensity: float = ms_util.MS_JOINT_REFERENCE_INTENSITY,
-    beta: float = ms_util.MS_JOINT_BETA,
-    solver_tolerance: float = ms_util.MS_JOINT_SOLVER_TOLERANCE,
-    solver_max_iterations: int = ms_util.MS_JOINT_SOLVER_MAX_ITERATIONS,
-    wavelength_range_nm: tuple[float, float] = ms_util.MS_JOINT_WAVELENGTH_RANGE_NM,
 ) -> None:
-    """Fit joint MS/camera spectra and append chunks to one native HDF5 file.
+    """Estimate each MS reading's spectrum, lux and melanopic EDI and write the MS groups.
 
     Args:
-        processed_filepath: Shared HDF5 file containing world timestamps and RGB averages from the world helper.
+        processed_filepath: Processed HDF5 file already holding the world timestamps
+            and per-frame RGB averages from the world helper.
         recording_metadata: Configuration from config.pkl, accepted for parity with world
-            processing and future metadata support; currently unused.
-        ms_files: Pairs of string or Path filenames. Ordered (timestamp .npy path, reading-buffer .npy path) pairs.
-            Each timestamp array flattens to (N,) in seconds on the world
-            recording clock. Each reading buffer has shape (N, channels), with
-            the first seven columns containing AS7341 F1-F7 measurements.
-        chunk_range: Zero-based (start, stop) chunk indices, stop exclusive;
+            processing; currently unused.
+        ms_files: Ordered (timestamp .npy path, reading-buffer .npy path) pairs. Each
+            timestamp array flattens to (N,) in seconds on the world recording clock.
+            Each reading buffer has shape (N, channels); the first ten columns are the
+            AS7341 channels F1-F8, Clear and NIR.
+        world_files: Raw world metadata/data pairs (must not be empty).
+        chunk_range: Zero-based (start, stop) MS chunk indices, stop exclusive;
             None means beginning/end. Defaults to all chunks.
-        overwrite_existing: Rebuild the processed MS groups even if the recording is complete.
+        overwrite_existing: Rebuild the MS groups even if the file is complete.
         verbose: Show progress over input chunk pairs.
         compression_level: Gzip compression level (0-9), default 4.
-        base_alpha: Joint-fit smoothness strength; defaults to the MATLAB model setting.
-        reference_intensity: Reference intensity used to scale smoothness.
-        beta: Joint-fit shrinkage strength; defaults to the MATLAB model setting.
-        solver_tolerance: Convergence tolerance for the joint fit.
-        solver_max_iterations: Maximum solver iterations per reading.
-        wavelength_range_nm: Exclusive fit limits in nanometers.
-        world_files: Pairs of string or Path filenames. Raw world metadata/data pairs required for camera alignment.
 
     Returns:
-        None. Writes the following layout, where N is the number of MS readings
-        and L is the number of wavelengths.
-
-        GKA/MSProcessed/
-        |-- commonTUncorrected            (N,) seconds
-        |-- commonTCorrected              (N,) seconds
-        |-- timestamps                         (N,) seconds
-        |-- counts                         (N, channels) raw MS counts
-        |-- illuminance/
-        |   |-- lux                        (N,) photopic illuminance in lux
-        |   `-- melanopicEdi              (N,) melanopic EDI in lux
-        |-- spectrum/
-        |   |-- radiance                   (N, L) spectral radiance in W/m²/sr/nm
-        |   `-- S                          (3,) start nm, step nm, wavelength count
-        `-- fit/
-            |-- fVal                       (N,) Euclidean norm of the ten residuals
-            `-- fitErrors                  (N, 10) observed minus predicted, F1-F7 then RGB
-
-        metadata/GKA/MSProcessed/  [attribute: msTimeOffsetS]
-        |-- meanCameraRgb                (N, 3) window-mean RGB
-        |-- worldFrameIndexBounds       (N, 2) zero-based [start, stop) world rows
-        |-- worldFrameCounts             (N,) frames per window
-        |-- msReadingBounds              (N, 2) window bounds in seconds
-        `-- ...                            fixed calibration, estimator and window settings
+        None. Writes the layout of _write_ms_groups. Every reading is fitted
+        (ms_util.estimate_minispect_radiance_spectrum, from the counts alone).
+        The camera averaging windows (meanCameraRgb, worldFrameIndexBounds,
+        worldFrameCounts, msReadingBounds) are kept for comparison only.
 
     Raises:
-        AssertionError: A covered MS window has nonfinite averaged RGB, or the saved
-            groups, datasets, or per-reading row counts are inconsistent.
+        AssertionError: A covered MS window has nonfinite averaged RGB.
         ValueError: World input list is empty, timestamp/reading counts differ,
-            or camera-window validation fails.
-        RuntimeError: The joint spectrum estimator fails to converge.
+            or no nonempty MS chunk is selected.
         OSError: A required input cannot be read or an output cannot be written.
 
     Notes:
-        Window boundaries use neighboring readings even across chunk boundaries.
-        Neighbor metadata is loaded on demand, including outside a selected chunk
-        range, so selecting a chunk does not change its alignment windows.
-        For MS times [5, 15, 25], midpoint boundaries are 10 and 20: world
-        times 1..30 form windows 1..10, 11..20, and 21..30. The first and last
-        windows extend to available recording edges; the calibrated MS offset is applied before matching world frames.
-        Spatial RGB means are averaged with equal weight per camera frame,
-        including frames spanning world chunk boundaries. World timestamps span
-        the recording; MS timestamps and readings are loaded chunkwise.
-        Windows without world frames retain their rows with NaN spectra and fit
-        diagnostics. Invalid measurements in covered windows still cause errors.
-        Per-reading arrays use extendible chunks, the requested gzip level, and shuffle.
-        S and constant fit metadata are written once. Rebuild only the processed MS groups on retry.
+        Window boundaries use neighboring readings even across chunk boundaries:
+        for MS times [5, 15, 25], midpoint boundaries are 10 and 20, so world
+        times 1..30 form windows 1..10, 11..20 and 21..30. The first and last
+        windows extend to the recording edges; the calibrated MS offset is
+        applied before matching world frames. Only the MS groups are rebuilt on retry.
     """
 
     if not overwrite_existing and _is_hdf5_complete(processed_filepath):
@@ -949,7 +910,7 @@ def _process_raw_ms_helper(
         )
 
     if not world_files:
-        raise ValueError("Joint spectral reconstruction requires world files")
+        raise ValueError("MS processing requires world files (for the camera windows)")
 
     with h5py.File(processed_filepath, "a") as processed_file:
         processed_file.attrs["completed"] = False
@@ -973,21 +934,9 @@ def _process_raw_ms_helper(
         if average_frames.shape != (len(world_timestamps), 3):
             raise ValueError("World averages must have one RGB row per timestamp")
 
-        # Keep the world data while rebuilding the MS results.
-        for path in ("M", "GKA/MSProcessed", "metadata/GKA/MSProcessed"):
-            if path in processed_file:
-                del processed_file[path]
-
-        data_group: h5py.Group = processed_file.create_group("GKA/MSProcessed")
-        metadata_group: h5py.Group = processed_file.create_group("metadata/GKA/MSProcessed")
-        metadata_group.attrs["msTimeOffsetS"] = ms_offset_s
-        spectrum_group: h5py.Group = data_group.create_group("spectrum")
-        data_group.create_group("fit")
-        illuminance_group: h5py.Group = data_group.create_group("illuminance")
-        illuminance_group.attrs["units"] = "lux"
-
-        # Track the next output row as successive MS chunks are appended.
-        readings_written: int = 0
+        # Per-reading arrays, collected over the selected chunks and fitted together.
+        collected: dict[str, list[np.ndarray]] = {name: [] for _, name in _MS_KEPT_DATASETS}
+        n_collected: int = 0
 
         # If we skipped any MS chunks, skip those same readings in the intermediate timestamps.
         first_reading: int = sum(
@@ -1046,11 +995,6 @@ def _process_raw_ms_helper(
                 f"MS readings require at least {ms_util.MS_AS_CHANNELS} AS channels; "
                 f"got {reading_buffer.shape[1]}: {data_path}"
             )
-
-            # Joint-spectrum lux and melanopic EDI are populated after fitting below.
-            # Missing camera coverage leaves these estimates NaN, like the spectrum.
-            illuminance_lux: np.ndarray = np.full(len(timestamps), np.nan)
-            melanopic_edi: np.ndarray = np.full(len(timestamps), np.nan)
 
             # For each reading in this buffer, find its first world frame and the index just
             # after its last frame. world_frame_index_bounds is (N, 2), using global world row indices.
@@ -1188,157 +1132,387 @@ def _process_raw_ms_helper(
 
             assert np.all(np.isfinite(rgb[has_world_frames])), "Nonfinite camera RGB averages in MS windows"
 
-            # Fit only covered readings, retaining every original output row.
-            # Initialize explicitly so even an entirely uncovered chunk can be saved.
-            sampling: np.ndarray = ms_util.MS_SPECTRAL_SAMPLING.copy()
-            radiance: np.ndarray = np.full(
-                (len(timestamps), ms_util.MS_SPECTRAL_WAVELENGTHS.size), np.nan,
-            )
-            fit_value: np.ndarray = np.full(len(timestamps), np.nan)
-            fit_errors: np.ndarray = np.full(
-                (len(timestamps), ms_util.MS_JOINT_CHANNEL_COUNT + 3), np.nan,
-            )
-            if np.any(has_world_frames):
-                (
-                    fitted_radiance, sampling, fitted_lux, fitted_melanopic_edi,
-                    fitted_value, fitted_errors,
-                ) = ms_util.estimate_joint_radiance_spectrum(
-                    reading_buffer[has_world_frames], rgb[has_world_frames],
-                    base_alpha=base_alpha, reference_intensity=reference_intensity, beta=beta,
-                    solver_tolerance=solver_tolerance, solver_max_iterations=solver_max_iterations,
-                    wavelength_range_nm=wavelength_range_nm,
-                )
-                radiance[has_world_frames] = fitted_radiance
-                illuminance_lux[has_world_frames] = fitted_lux
-                melanopic_edi[has_world_frames] = fitted_melanopic_edi
-                fit_value[has_world_frames] = fitted_value
-                fit_errors[has_world_frames] = fitted_errors
-
-            # Keep fixed run settings separate from arrays that grow with each chunk.
-            # These settings describe the actual fit above; calibration coefficients
-            # come directly from ms_util, rather than being copied by hand here.
-            processing_settings: dict[str, object] = {
-                "worldFrameIndexBoundsConvention": "zero-based world row indices, start inclusive, stop exclusive",
-                "estimator": "estimateJointRadianceSpectrum",
-                "illuminanceMethod": "joint spectrum projected through photoreceptor sensitivities",
-                "photoreceptorCalibration": "sensorToPhotoreceptorMatrix.mat",
-                "windowConvention": "left-open, right-closed; outer time bounds extend to recording edges",
-                "windowTimeUnits": "seconds",
-                "worldTimestampScale": WORLD_NANOSECONDS_TO_SECONDS,
-                "radianceUnits": "W/m^2/sr/nm",
-                "baseAlpha": base_alpha,
-                "referenceIntensity": reference_intensity,
-                "beta": beta,
-                "solverTolerance": solver_tolerance,
-                "solverMaxIterations": solver_max_iterations,
-                "wavelengthRangeNm": wavelength_range_nm,
-                "minispectRadianceWeights": ms_util.MS_RADIANCE_WEIGHTS[:ms_util.MS_JOINT_CHANNEL_COUNT],
-            }
-
-            # Append each per-reading array along its first axis, preserving float precision.
-            ms_start: int = first_reading + readings_written
+            # Collect this chunk's per-reading arrays; all readings are fitted together below.
+            ms_start: int = first_reading + n_collected
             ms_stop: int = ms_start + len(timestamps)
-            chunk_arrays_by_path: dict[str, np.ndarray] = {
-                "GKA/MSProcessed/commonTUncorrected": ms["commonTUncorrected"][ms_start:ms_stop],
-                "GKA/MSProcessed/commonTCorrected": ms["commonTCorrected"][ms_start:ms_stop],
-                "GKA/MSProcessed/timestamps": timestamps,
-                "GKA/MSProcessed/counts": reading_buffer,
-                "GKA/MSProcessed/illuminance/lux": illuminance_lux,
-                "GKA/MSProcessed/illuminance/melanopicEdi": melanopic_edi,
-                "GKA/MSProcessed/spectrum/radiance": radiance,
-                "GKA/MSProcessed/fit/fVal": fit_value,
-                "GKA/MSProcessed/fit/fitErrors": fit_errors,
-                "metadata/GKA/MSProcessed/worldFrameIndexBounds": world_frame_index_bounds,
-                "metadata/GKA/MSProcessed/meanCameraRgb": rgb,
-                "metadata/GKA/MSProcessed/worldFrameCounts": frame_counts,
-                "metadata/GKA/MSProcessed/msReadingBounds": ms_reading_bounds,
+            chunk_arrays: dict[str, np.ndarray] = {
+                "commonTUncorrected": ms["commonTUncorrected"][ms_start:ms_stop],
+                "commonTCorrected": ms["commonTCorrected"][ms_start:ms_stop],
+                "timestamps": timestamps,
+                "counts": reading_buffer,
+                "worldFrameIndexBounds": world_frame_index_bounds,
+                "meanCameraRgb": rgb,
+                "worldFrameCounts": frame_counts,
+                "msReadingBounds": ms_reading_bounds,
             }
+            for name, values in chunk_arrays.items():
+                if len(values) != len(timestamps):
+                    raise ValueError(f"Expected {len(timestamps)} rows of {name} for {data_path}")
+                collected[name].append(values)
+            n_collected += len(timestamps)
 
-            # Reserve the same output rows in every dataset. If 100 readings were
-            # already saved and this chunk has 20, write rows [100:120].
-            end_reading: int = readings_written + len(timestamps)
-
-            for dataset_path, chunk_values in chunk_arrays_by_path.items():
-
-                if len(chunk_values) != len(timestamps):
-                    raise ValueError(f"Expected {len(timestamps)} rows in {dataset_path} for {data_path}")
-
-                # The first chunk creates an empty dataset with this array's trailing
-                # dimensions. None allows only the first (reading) axis to grow.
-                if dataset_path not in processed_file:
-                    processed_file.create_dataset(
-                        dataset_path, shape=(0, *chunk_values.shape[1:]),
-                        maxshape=(None, *chunk_values.shape[1:]), dtype=chunk_values.dtype,
-                        chunks=True, compression="gzip", compression_opts=compression_level, shuffle=True,
-                    )
-
-                # Extend the existing dataset and write this chunk into its new rows.
-                dataset: h5py.Dataset = processed_file[dataset_path]
-                dataset.resize(end_reading, axis=0)
-                dataset[readings_written:end_reading] = chunk_values
-
-            # The wavelength support and fixed estimator settings do not vary by chunk.
-            # The first chunk writes S and fixed settings once. Later chunks only
-            # check that their wavelength support still matches the saved spectra.
-            if readings_written == 0:
-                spectrum_group.create_dataset(
-                    "S", data=sampling, chunks=True,
-                    compression="gzip", compression_opts=compression_level, shuffle=True,
-                )
-
-                # Strings need UTF-8 storage; numeric settings retain their dtype.
-                for setting_name, setting_value in processing_settings.items():
-                    if isinstance(setting_value, str):
-                        metadata_group.create_dataset(
-                            setting_name, data=setting_value, dtype=h5py.string_dtype("utf-8")
-                        )
-                    else:
-                        setting_array: np.ndarray = np.asarray(setting_value)
-
-                        # HDF5 scalar datasets do not support chunk compression.
-                        dataset_options: dict[str, object] = {}
-                        if setting_array.ndim > 0:
-                            dataset_options = dict(
-                                chunks=True, compression="gzip",
-                                compression_opts=compression_level, shuffle=True,
-                            )
-                        metadata_group.create_dataset(setting_name, data=setting_array, **dataset_options)
-
-            elif not np.array_equal(spectrum_group["S"][:], sampling):
-                raise ValueError("MS wavelength support changed between chunks")
-
-            # Advance the cursor only after all arrays in this chunk are written.
-            readings_written = end_reading
-
-            # Push HDF5 buffers to the file while keeping it open for the next chunk.
-            processed_file.flush()
-
-        if readings_written == 0:
+        if n_collected == 0:
             raise ValueError("No nonempty MS chunks selected")
 
-        # Check that each expected group exists in the output file.
-        for group_name in ("GKA/MSProcessed", "metadata/GKA/MSProcessed",
-                           "GKA/MSProcessed/spectrum", "GKA/MSProcessed/fit", "GKA/MSProcessed/illuminance"):
-            assert isinstance(processed_file.get(group_name), h5py.Group), f"Expected an HDF5 group at /{group_name}."
+        kept: dict[str, np.ndarray] = {name: np.concatenate(values) for name, values in collected.items()}
+        estimate: dict[str, np.ndarray] = ms_util.estimate_minispect_radiance_spectrum(kept["counts"])
 
-        # Check the saved timestamps against the number of readings we wrote.
-        saved_timestamps = data_group.get("timestamps")
-        assert isinstance(saved_timestamps, h5py.Dataset), "Expected an HDF5 dataset at /GKA/MSProcessed/timestamps."
-        assert saved_timestamps.shape == (readings_written,), f"Expected {readings_written} MS timestamps."
-        total_readings: int = len(saved_timestamps)
-
-        # Every per-reading dataset must have one row per saved timestamp.
-        for path in chunk_arrays_by_path:
-            dataset = processed_file.get(path)
-            assert isinstance(dataset, h5py.Dataset), f"Expected an HDF5 dataset at /{path}."
-            assert dataset.ndim > 0 and len(dataset) == total_readings, f"Expected {total_readings} rows in /{path}."
-
-        # The wavelength sampling and fixed fit settings are written once for the recording.
-        assert isinstance(spectrum_group.get("S"), h5py.Dataset), "Expected an HDF5 dataset at /GKA/MSProcessed/spectrum/S."
-        for name in processing_settings:
-            assert isinstance(metadata_group.get(name), h5py.Dataset), f"Expected an HDF5 dataset at /metadata/GKA/MSProcessed/{name}."
+        # Keep the world data while rebuilding the MS results.
+        for path in ("M", MS_PROCESSED_GROUP, MS_PROCESSED_METADATA_GROUP):
+            if path in processed_file:
+                del processed_file[path]
+        _write_ms_groups(
+            processed_file, kept, estimate, ms_offset_s=ms_offset_s,
+            compression_level=compression_level, updated_by="full",
+        )
 
     return
+
+
+# Locations of the processed minispect results, and the version of the whole
+# processed-file layout (1: up to the joint minispect + camera fit; 2: the
+# minispect-only estimate, ms_util.MS_PROCESSED_VERSION 2). An in-place MS
+# update brings a version 1 file to version 2: the MS groups were the only change.
+MS_PROCESSED_GROUP: str = "GKA/MSProcessed"
+MS_PROCESSED_METADATA_GROUP: str = "metadata/GKA/MSProcessed"
+PROCESSED_FORMAT_VERSION: int = 2
+
+# Per-reading datasets kept unchanged by an in-place update: (group, name).
+_MS_KEPT_DATASETS: tuple[tuple[str, str], ...] = (
+    (MS_PROCESSED_GROUP, "commonTUncorrected"),
+    (MS_PROCESSED_GROUP, "commonTCorrected"),
+    (MS_PROCESSED_GROUP, "timestamps"),
+    (MS_PROCESSED_GROUP, "counts"),
+    (MS_PROCESSED_METADATA_GROUP, "worldFrameIndexBounds"),
+    (MS_PROCESSED_METADATA_GROUP, "meanCameraRgb"),
+    (MS_PROCESSED_METADATA_GROUP, "worldFrameCounts"),
+    (MS_PROCESSED_METADATA_GROUP, "msReadingBounds"),
+)
+
+
+def _write_ms_groups(
+    processed_file: h5py.File,
+    kept: dict[str, np.ndarray],
+    estimate: dict[str, np.ndarray],
+    ms_offset_s: float,
+    compression_level: int = 4,
+    updated_by: Literal["full", "inPlace"] = "full",
+    data_path: str = MS_PROCESSED_GROUP,
+    metadata_path: str = MS_PROCESSED_METADATA_GROUP,
+) -> None:
+    """Write the processed MS groups, the same way for a full build and an in-place update.
+
+    Args:
+        processed_file: Open, writable processed file; data_path and metadata_path
+            must not exist yet.
+        kept: Per-reading arrays that do not depend on the estimator (names as in
+            _MS_KEPT_DATASETS).
+        estimate: Output of ms_util.estimate_minispect_radiance_spectrum for kept["counts"].
+        ms_offset_s: MS clock offset applied to the timestamps (seconds).
+        compression_level: Gzip level for the array datasets.
+        updated_by: "full" (written with the world data) or "inPlace" (update_ms_processed).
+        data_path, metadata_path: Where to write (temporary names during an update).
+
+    Layout (N readings, 145 wavelengths):
+
+        GKA/MSProcessed/   [attributes: msProcessedVersion, msEstimator, msWeightsFile,
+        |                   msWeightsCreated, msWeightsHash, msPriorFile, msPriorCreated,
+        |                   msPriorHash, msUpdated, msUpdatedBy]
+        |-- commonTUncorrected, commonTCorrected, timestamps   (N,) seconds
+        |-- counts                     (N, channels) raw MS reading buffer
+        |-- spectrum/radiance          (N, 145) W/m^2/sr/nm;  spectrum/S (3,) [380 5 145]
+        |-- illuminance/lux            (N,) photopic illuminance
+        |-- illuminance/melanopicEdi   (N,) melanopic EDI (lux)
+        `-- fit/class                  (N,) 1 daylight, 2 electric, 0 not fitted
+            fit/classProb              (N, 2)
+            fit/scale                  (N,) radiance summed over 380-780 nm (W/m^2/sr)
+            fit/predictedCounts        (N, 10) counts predicted from the spectrum
+            fit/usedChannels           (N, 10) 1 where the channel entered the fit
+            fit/nearIRFraction         (N,) radiance above 780 nm / total
+            fit/priorDistance          (N,) Mahalanobis distance of the shape from its class
+        metadata/GKA/MSProcessed/  [attribute: msTimeOffsetS]
+        |-- meanCameraRgb (N, 3), worldFrameIndexBounds (N, 2), worldFrameCounts (N,),
+        |   msReadingBounds (N, 2): camera windows, kept for comparison only
+        `-- estimator settings and provenance (strings and numbers)
+
+    Unfitted readings (fewer than three usable channels) are NaN. The root
+    attribute processedFormatVersion is set to PROCESSED_FORMAT_VERSION.
+    """
+    cal: dict = ms_util.load_minispect_calibration()
+    n_readings: int = len(kept["timestamps"])
+
+    def put(group: h5py.Group, name: str, values: object) -> None:
+        if isinstance(values, str):
+            group.create_dataset(name, data=values, dtype=h5py.string_dtype("utf-8"))
+            return
+        array: np.ndarray = np.asarray(values)
+        if array.dtype.kind in "US":
+            group.create_dataset(name, data=array.astype(object), dtype=h5py.string_dtype("utf-8"))
+            return
+        options: dict[str, object] = {}
+        if array.ndim > 0 and array.size > 0:
+            options = dict(chunks=True, compression="gzip", compression_opts=compression_level, shuffle=True)
+        group.create_dataset(name, data=array, **options)
+
+    per_reading: dict[str, np.ndarray] = {
+        "spectrum/radiance": estimate["radiance"],
+        "illuminance/lux": estimate["lux"],
+        "illuminance/melanopicEdi": estimate["melanopic_edi"],
+        "fit/class": estimate["class_index"].astype(np.int8),
+        "fit/classProb": estimate["class_prob"],
+        "fit/scale": estimate["scale"],
+        "fit/predictedCounts": estimate["predicted_counts"],
+        "fit/usedChannels": estimate["used_channels"].astype(np.uint8),
+        "fit/nearIRFraction": estimate["near_ir_fraction"],
+        "fit/priorDistance": estimate["prior_distance"],
+    }
+    for name, values in list(per_reading.items()) + [(k, v) for k, v in kept.items()]:
+        if len(values) != n_readings:
+            raise ValueError(f"Expected {n_readings} rows in {name}; got {len(values)}.")
+
+    data_group: h5py.Group = processed_file.create_group(data_path)
+    metadata_group: h5py.Group = processed_file.create_group(metadata_path)
+    metadata_group.attrs["msTimeOffsetS"] = ms_offset_s
+
+    for group_path, name in _MS_KEPT_DATASETS:
+        put(data_group if group_path == MS_PROCESSED_GROUP else metadata_group, name, kept[name])
+    for name, values in per_reading.items():
+        put(data_group, name, values)
+    put(data_group, "spectrum/S", estimate["S"])
+    data_group["illuminance"].attrs["units"] = "lux"
+    data_group["fit/class"].attrs["classes"] = "0 not fitted, " + ", ".join(
+        f"{index + 1} {name}" for index, name in enumerate(cal["classes"])
+    )
+
+    settings: dict[str, object] = {
+        "worldFrameIndexBoundsConvention": "zero-based world row indices, start inclusive, stop exclusive",
+        "windowConvention": "left-open, right-closed; outer time bounds extend to recording edges",
+        "windowTimeUnits": "seconds",
+        "worldTimestampScale": WORLD_NANOSECONDS_TO_SECONDS,
+        "estimator": ms_util.MS_ESTIMATOR_NAME,
+        "illuminanceMethod": "minispect-only spectrum (two-class spectral prior) projected through photoreceptor sensitivities",
+        "photoreceptorCalibration": "derived/sensorToPhotoreceptorMatrix.mat",
+        "radianceUnits": "W/m^2/sr/nm",
+        "channels": np.array(ms_util.MS_CHANNEL_NAMES),
+        "fittedChannels": np.array(ms_util.MS_CHANNEL_NAMES),
+        "classNames": np.array(cal["classes"]),
+        "minispectRadianceWeights": cal["weights"],
+        "relErr": cal["rel_err"],
+        "saturationCount": cal["saturation_count"],
+        "ridge": ms_util.MS_ESTIMATOR_RIDGE,
+        "scaleSD": ms_util.MS_ESTIMATOR_SCALE_SD,
+        "minimumChannels": ms_util.MS_ESTIMATOR_MIN_CHANNELS,
+        "weightsFile": cal["weights_file"],
+        "weightsCreated": cal["weights_created"],
+        "weightsHash": cal["weights_hash"],
+        "priorFile": cal["prior_file"],
+        "priorCreated": cal["prior_created"],
+        "priorHash": cal["prior_hash"],
+    }
+    for name, value in settings.items():
+        put(metadata_group, name, value)
+
+    data_group.attrs.update({
+        "msProcessedVersion": ms_util.MS_PROCESSED_VERSION,
+        "msEstimator": ms_util.MS_ESTIMATOR_NAME,
+        "msWeightsFile": cal["weights_file"],
+        "msWeightsCreated": cal["weights_created"],
+        "msWeightsHash": cal["weights_hash"],
+        "msPriorFile": cal["prior_file"],
+        "msPriorCreated": cal["prior_created"],
+        "msPriorHash": cal["prior_hash"],
+        "msUpdated": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
+        "msUpdatedBy": updated_by,
+    })
+    processed_file.attrs["processedFormatVersion"] = PROCESSED_FORMAT_VERSION
+
+
+def ms_processed_status(processed_filepath: str | Path) -> tuple[bool, str]:
+    """Report whether a processed file's MS results are current.
+
+    Current means: GKA/MSProcessed exists, its msProcessedVersion (missing = 1,
+    the joint fit) equals ms_util.MS_PROCESSED_VERSION, and its weights and
+    prior hashes equal those of the derived files in use.
+
+    Returns:
+        (current, reason): reason is "current" or says what differs.
+    """
+    cal: dict = ms_util.load_minispect_calibration()
+    with h5py.File(processed_filepath, "r") as processed_file:
+        group = processed_file.get(MS_PROCESSED_GROUP)
+        if not isinstance(group, h5py.Group):
+            return False, "no MS group"
+        version: int = int(group.attrs.get("msProcessedVersion", 1))
+        if version != ms_util.MS_PROCESSED_VERSION:
+            return False, f"MS version {version} (code {ms_util.MS_PROCESSED_VERSION})"
+        if group.attrs.get("msWeightsHash", "") != cal["weights_hash"]:
+            return False, "minispect weights changed"
+        if group.attrs.get("msPriorHash", "") != cal["prior_hash"]:
+            return False, "spectral prior changed"
+    return True, "current"
+
+
+def update_ms_processed(
+    processed_filepaths: str | Path | Sequence[str | Path],
+    force: bool = False,
+    compression_level: int = 4,
+    log: "TimingLog | None" = None,
+) -> list[Path]:
+    """Recompute the MS results of finished processed files in place.
+
+    For each file that is not current (ms_processed_status), or every file with
+    force=True: read GKA/MSProcessed/counts, run the minispect estimate, and
+    replace only GKA/MSProcessed and metadata/GKA/MSProcessed. Counts, time
+    vectors and the camera-window bookkeeping are copied unchanged; every other
+    group (world frames, eye data, IMU) is untouched, so a file is updated in
+    seconds. Files that share their counts (processed_foveated.hdf5 and
+    processed_median.hdf5 of one recording) are fitted once.
+
+    Safety: the root completed attribute is FALSE while the file is changed and
+    TRUE again at the end. The new groups are written under temporary names
+    and then renamed, so an interruption leaves either the old groups or the
+    new ones, and an incomplete file (which the batch rebuilds).
+
+    Args:
+        processed_filepaths: One processed file or several.
+        force: Update even if current.
+        compression_level: Gzip level of the rewritten datasets.
+        log: Optional TimingLog for one line per file.
+
+    Returns:
+        The files that were updated.
+
+    Raises:
+        ValueError: A file is incomplete or lacks the MS groups to update from.
+        OSError: A file cannot be opened for writing.
+    """
+    paths: list[Path] = (
+        [Path(processed_filepaths)] if isinstance(processed_filepaths, (str, Path))
+        else [Path(path) for path in processed_filepaths]
+    )
+    updated: list[Path] = []
+    estimates: dict[str, dict[str, np.ndarray]] = {}
+    for path in paths:
+        current, reason = ms_processed_status(path)
+        if current and not force:
+            continue
+        start: float = time.perf_counter()
+        with h5py.File(path, "r+") as processed_file:
+            if not bool(processed_file.attrs.get("completed", False)):
+                raise ValueError(f"{path} is incomplete; rebuild it instead of updating it.")
+            for group_path, name in _MS_KEPT_DATASETS:
+                if f"{group_path}/{name}" not in processed_file:
+                    raise ValueError(f"{path} lacks /{group_path}/{name}; cannot update the MS results in place.")
+            kept: dict[str, np.ndarray] = {
+                name: processed_file[f"{group_path}/{name}"][()] for group_path, name in _MS_KEPT_DATASETS
+            }
+            ms_offset_s: float = float(processed_file[MS_PROCESSED_METADATA_GROUP].attrs.get(
+                "msTimeOffsetS", ms_util.MS_TIME_OFFSET / 1000
+            ))
+
+            # Fit once per distinct set of counts.
+            key: str = hashlib.sha256(np.ascontiguousarray(kept["counts"]).tobytes()).hexdigest()
+            if key not in estimates:
+                estimates[key] = ms_util.estimate_minispect_radiance_spectrum(kept["counts"])
+            estimate: dict[str, np.ndarray] = estimates[key]
+
+            temporary_data: str = MS_PROCESSED_GROUP + "_updating"
+            temporary_metadata: str = MS_PROCESSED_METADATA_GROUP + "_updating"
+            processed_file.attrs["completed"] = False
+            processed_file.flush()
+            for temporary in (temporary_data, temporary_metadata):
+                if temporary in processed_file:
+                    del processed_file[temporary]
+            _write_ms_groups(
+                processed_file, kept, estimate, ms_offset_s=ms_offset_s,
+                compression_level=compression_level, updated_by="inPlace",
+                data_path=temporary_data, metadata_path=temporary_metadata,
+            )
+            processed_file.flush()
+            del processed_file[MS_PROCESSED_GROUP]
+            del processed_file[MS_PROCESSED_METADATA_GROUP]
+            processed_file.move(temporary_data, MS_PROCESSED_GROUP)
+            processed_file.move(temporary_metadata, MS_PROCESSED_METADATA_GROUP)
+            processed_file.attrs["completed"] = True
+        updated.append(path)
+        if log is not None:
+            log(f"MS updated in place: {path} ({reason}; {len(kept['counts'])} readings, "
+                f"{time.perf_counter() - start:.0f} s)")
+    return updated
+
+
+def _is_online_only(path: Path) -> bool:
+    """Return True for a cloud placeholder whose contents are not on the local disk."""
+    info: os.stat_result = path.stat()
+    dataless: int = getattr(stat, "SF_DATALESS", 0x40000000)
+    return bool(getattr(info, "st_flags", 0) & dataless) or (info.st_size > 0 and info.st_blocks == 0)
+
+
+def update_ms_processed_tree(
+    data_root: str | Path,
+    force: bool = False,
+    log_path: str | Path | None = None,
+    dry_run: bool = False,
+    verbose: bool = True,
+) -> dict[str, list[Path]]:
+    """Bring the MS results of every finished processed file under data_root up to date.
+
+    Looks for processed_foveated.hdf5 and processed_median.hdf5 in each
+    recording folder (FLIC_<id>/<activity>/<n>/) and calls update_ms_processed
+    on those that are complete and not current. Skips cloud placeholders
+    (online-only files) and incomplete files (the batch rebuilds those), and
+    logs what it changed.
+
+    Args:
+        data_root: For example /Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia.
+        force: Update current files too.
+        log_path: Optional text log (appended).
+        dry_run: Only report what would be updated.
+        verbose: Print each line.
+
+    Returns:
+        Lists of paths keyed "updated" (or "would update" in a dry run),
+        "current", "online-only", "incomplete" and "failed".
+    """
+    outcome: dict[str, list[Path]] = {
+        key: [] for key in ("would update" if dry_run else "updated", "current", "online-only", "incomplete", "failed")
+    }
+    with TimingLog(log_path, echo=verbose) as log:
+        log(f"MS update over {data_root} (force={force}, dry_run={dry_run})")
+        folders: list[Path] = natsorted({
+            path.parent for name in ("processed_foveated.hdf5", "processed_median.hdf5")
+            for path in Path(data_root).glob(f"FLIC_*/*/*/{name}")
+        })
+        for folder in folders:
+            candidates: list[Path] = []
+            for name in ("processed_foveated.hdf5", "processed_median.hdf5"):
+                path: Path = folder / name
+                if not path.is_file():
+                    continue
+                if _is_online_only(path):
+                    outcome["online-only"].append(path)
+                    log(f"skipped (online-only): {path}")
+                elif not _is_hdf5_complete(path):
+                    outcome["incomplete"].append(path)
+                    log(f"skipped (incomplete): {path}")
+                elif not force and ms_processed_status(path)[0]:
+                    outcome["current"].append(path)
+                else:
+                    candidates.append(path)
+            if not candidates:
+                continue
+            if dry_run:
+                for path in candidates:
+                    outcome["would update"].append(path)
+                    log(f"would update: {path} ({ms_processed_status(path)[1]})")
+                continue
+            try:
+                outcome["updated"].extend(update_ms_processed(candidates, force=force, log=log))
+            except Exception as error:
+                outcome["failed"].extend(candidates)
+                log(f"FAILED {folder}: {error}")
+        log("; ".join(f"{key} {len(paths)}" for key, paths in outcome.items()))
+    return outcome
 
 
 
@@ -1485,7 +1659,7 @@ def process_raw_recording(
     timing_log_dir: str | Path | None = DEFAULT_TIMING_LOG_DIR,
     anti_alias_sigma_deg: float = world_util.WORLD_ANTI_ALIAS_SIGMA_DEG,
 ) -> None:
-    """Process world-camera data first, then joint minispectrometer spectra.
+    """Process world-camera data first, then the minispectrometer spectra.
 
     Args:
         path_to_raw: String or Path. Existing nonempty directory of raw world/MS chunks and config.pkl.
@@ -1561,6 +1735,21 @@ def process_raw_recording(
         index for index, path in enumerate(processed_filepaths)
         if overwrite_existing or not _is_hdf5_complete(path)
     ]
+
+    # Finished files whose MS results predate the current estimator, weights or
+    # prior are updated in place (seconds) instead of being rebuilt (hours).
+    finished: list[Path] = [path for index, path in enumerate(processed_filepaths) if index not in todo]
+    outdated: list[Path] = [path for path in finished if not ms_processed_status(path)[0]]
+    if outdated:
+        update_label: str = "_".join(outdated[0].parts[-4:-1])
+        update_stamp: str = f"{datetime.now():%Y%m%d_%H%M%S}"
+        with TimingLog(
+            None if timing_log_dir is None else Path(timing_log_dir) / f"{update_label}_msUpdate_{update_stamp}.log",
+            echo=verbose,
+        ) as update_log:
+            update_ms_processed(outdated, log=update_log)
+            update_log.save_copy(outdated[0].parent / f"msUpdate_{update_stamp}.log")
+
     if not todo:
         return
     processed_filepaths = [processed_filepaths[index] for index in todo]
@@ -1726,6 +1915,7 @@ def process_raw_recording(
         # Mark each processed file as completely finished
         for processed_filepath in build_paths:
             with h5py.File(processed_filepath, "r+") as output:
+                output.attrs["processedFormatVersion"] = PROCESSED_FORMAT_VERSION
                 output.attrs["completed"] = True
 
         # Send the finished files to their final paths. If one copy fails, keep the

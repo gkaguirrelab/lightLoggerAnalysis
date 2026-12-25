@@ -7,32 +7,19 @@ function [minispectValues, meanSpectralRadiance, meanSpectralRadianceS] = estima
 persistent miniSpectT miniSpectWls miniSpectKVals
 
 if isempty(miniSpectT)
-    % Load spectral sensitivity
-    sensFileName = fullfile(...
-        tbLocateProjectSilent('lightLoggerAnalysis'),...
-        'data',...
-        'ASM7341_spectralSensitivity.mat');
-    load(sensFileName, 'T');
-    miniSpectWls = T.wl;
-    rawT = table2array(T(:, ["F1" "F2" "F3", "F4", "F5", "F6", "F7", "F8", "Clear","NIR"]))';
-    % Max-normalize sensitivity matrix matching calibration dot product
-    miniSpectT = rawT ./ max(rawT, [], 2);
+    % Peak-normalized sensitivities (derived/ASM7341_spectralSensitivity_numeric.mat)
+    [miniSpectWls, sens] = minispectSensitivity();
+    miniSpectT = sens';
 end
 
 if isempty(miniSpectKVals)
-    % Load calibration weights / coefficients
-    weightFileName = fullfile(...
-        tbLocateProjectSilent('lightLoggerAnalysis'),...
-        'derived',...
-        'minispectRadianceWeights.mat');
-    load(weightFileName, 'fitObj');
-    nChannels = size(miniSpectT, 1);
-    miniSpectKVals = fitObj.coeff(1:nChannels, 2);
+    % Radiance weights (log10 counts per W/m^2/sr), F1-F8, Clear, NIR. The
+    % NIR weight is the mean of the other nine ND 0 weights (uncalibrated);
+    % see defineMinispectRadianceWeights.
+    W = load(fullfile(tbLocateProjectSilent('lightLoggerAnalysis'), 'derived', ...
+        'minispectRadianceWeights.mat'), 'weights');
+    miniSpectKVals = W.weights(:);
 end
-
-% We replace the NIR K val with the mean of the other channels, as we do
-% not have a good way to measure this k value empirically
-miniSpectKVals(10) = mean(miniSpectKVals(1:9));
 
 % Get wavelengths from radianceModelS
 modelWls = SToWls(radianceModelS);

@@ -21,10 +21,10 @@ load(fileName,'worldFrame','AGCSettings','minispectValue')
 % Obtain the demosaiced image
 radianceMapDemosaiced = demosaicRadianceMap(imageStages{end});
 
-% Obtain the mean environmental radiance from the  minispect and
-% radianceMap
-[meanSceneRadiance, S, minispectIllumLux, minispecteMelEDI] = ...
-    estimateJointRadianceSpectrum(minispectValue.AS, radianceMapDemosaiced);
+% Obtain the mean environmental radiance from the minispect alone
+msEstimate = estimateMinispectRadianceSpectrum(double(minispectValue.AS(:)));
+meanSceneRadiance = msEstimate.radiance; S = msEstimate.S;
+minispectIllumLux = msEstimate.lux; minispecteMelEDI = msEstimate.melEDI;
 
 % Obtain the foveated integrated cone radiance, further converted into
 % post-receptoral channels.

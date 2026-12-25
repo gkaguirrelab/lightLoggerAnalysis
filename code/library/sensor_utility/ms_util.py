@@ -6,6 +6,7 @@ temperature sensors. Supports serial packet parsing, chunk-based data
 loading, and accelerometer timestamp generation.
 """
 
+import hashlib
 import os
 import sys
 from functools import lru_cache
@@ -18,38 +19,16 @@ from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
 import scipy.io
+import scipy.linalg
+import scipy.optimize
 from natsort import natsorted
-from scipy.interpolate import CubicSpline
-from scipy.optimize import OptimizeResult, lsq_linear
 from tqdm.auto import tqdm
 
 
-# Define constants for the project calibration data used to reconstruct the
-# environmental radiance spectrum from minispectrometer values.
+# Project folders holding the calibration data and the derived files.
 _PROJECT_ROOT: Path = Path(__file__).resolve().parents[3]
 _DATA_DIR: Path = _PROJECT_ROOT / "data"
 _DERIVED_CALIBRATION_DIR: Path = _PROJECT_ROOT / "derived"
-
-_MS_SPECTRAL_SENSITIVITY_DATA: dict[str, Any] = scipy.io.loadmat(
-    _DATA_DIR / "ASM7341_spectralSensitivity_numeric.mat"
-)
-MS_SPECTRAL_WAVELENGTHS: np.ndarray = _MS_SPECTRAL_SENSITIVITY_DATA["miniSpectWls"].astype(np.float64, copy=False).reshape(-1)
-MS_SPECTRAL_SENSITIVITY: np.ndarray = _MS_SPECTRAL_SENSITIVITY_DATA["miniSpectT"].astype(np.float64, copy=False)
-
-_MS_RADIANCE_WEIGHT_DATA: dict[str, Any] = scipy.io.loadmat(
-    _DERIVED_CALIBRATION_DIR / "minispectRadianceWeights.mat",
-    simplify_cells=True,
-)
-MS_RADIANCE_WEIGHTS: np.ndarray = np.asarray(_MS_RADIANCE_WEIGHT_DATA["fitObj"]["coeff"], dtype=np.float64)[:MS_SPECTRAL_SENSITIVITY.shape[0], 1]
-MS_SPECTRAL_SAMPLING: np.ndarray = np.array(
-    [MS_SPECTRAL_WAVELENGTHS[0], np.diff(MS_SPECTRAL_WAVELENGTHS)[0], MS_SPECTRAL_WAVELENGTHS.size],
-    dtype=np.float64,
-)
-MS_RADIANCE_SECOND_DERIVATIVE: np.ndarray = np.diff(
-    np.eye(MS_SPECTRAL_WAVELENGTHS.size), n=2, axis=0
-)
-MS_RADIANCE_REGULARIZATION_BASE_ALPHA: float = 1e6
-MS_RADIANCE_REGULARIZATION_REFERENCE_INTENSITY: float = 0.05
 
 
 # Add this offset to MS timestamps to align them with the world camera.
@@ -93,527 +72,278 @@ MS_NAMES_AND_CHANNELS: dict[str, int] = {sensor_name: num_channels
                                         }
 
 
-# Joint-fit defaults match estimateJointRadianceSpectrum.m. These are model
-# choices, not measured calibration coefficients; callers may tune the fit defaults.
-MS_JOINT_CHANNEL_COUNT: int = 7  # AS7341 F1-F7; combined with camera RGB.
-MS_JOINT_WAVELENGTH_RANGE_NM: tuple[float, float] = (200.0, 1000.0)
-MS_JOINT_BASE_ALPHA: float = 5e7
-MS_JOINT_REFERENCE_INTENSITY: float = 0.05
-MS_JOINT_BETA: float = 10.0
-MS_JOINT_SOLVER_TOLERANCE: float = 1e-12
-MS_JOINT_SOLVER_MAX_ITERATIONS: int = 5000
+# Minispect-only spectral estimate under a two-class spectral prior. The
+# MATLAB twin is estimateMinispectRadianceSpectrum.m; both read the same
+# derived files, which only the MATLAB define* routines write:
+#   derived/ASM7341_spectralSensitivity_numeric.mat  (defineMinispectSensitivity)
+#   derived/minispectRadianceWeights.mat              (defineMinispectRadianceWeights)
+#   derived/minispectSpectralPrior.mat                (defineMinispectSpectralPrior)
+#   derived/sensorToPhotoreceptorMatrix.mat           (defineSensorToPhotoreceptorMatrix)
+MS_SENSITIVITY_FILE: Path = _DERIVED_CALIBRATION_DIR / "ASM7341_spectralSensitivity_numeric.mat"
+MS_WEIGHTS_FILE: Path = _DERIVED_CALIBRATION_DIR / "minispectRadianceWeights.mat"
+MS_PRIOR_FILE: Path = _DERIVED_CALIBRATION_DIR / "minispectSpectralPrior.mat"
+MS_PHOTORECEPTOR_FILE: Path = _DERIVED_CALIBRATION_DIR / "sensorToPhotoreceptorMatrix.mat"
+
+# Version of the GKA/MSProcessed contents: 1 = joint minispect + camera fit
+# (estimateJointRadianceSpectrum; files without the attribute), 2 = this estimator.
+MS_PROCESSED_VERSION: int = 2
+MS_ESTIMATOR_NAME: str = "minispectSpectralPrior"
+MS_ESTIMATOR_RIDGE: float = 1e-3      # covariance ridge, as a fraction of its mean variance
+MS_ESTIMATOR_SCALE_SD: float = 1.0    # prior SD of the overall level, relative to the level
+MS_ESTIMATOR_MIN_CHANNELS: int = 3    # readings with fewer usable channels are NaN
+MS_ESTIMATOR_PASSES: int = 2          # level updates per class
+MS_CHANNEL_NAMES: tuple[str, ...] = ("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "Clear", "NIR")
+
+
+def _mat_text(value: Any) -> str:
+    """Return a MATLAB char array (as loaded by scipy) as a Python string."""
+    return str(np.asarray(value).squeeze()) if np.size(value) else ""
+
+
+def file_sha256(path: str | os.PathLike[str]) -> str:
+    """Return the SHA-256 hex digest of a file's bytes."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 @lru_cache(maxsize=1)
-def _joint_radiance_model(
-    wavelength_range_nm: tuple[float, float] = MS_JOINT_WAVELENGTH_RANGE_NM,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return the joint sensitivity matrix and the fitted-wavelength mask.
-
-    Args:
-        wavelength_range_nm: Exclusive lower and upper fit limits in nanometers.
+def load_minispect_calibration() -> dict[str, Any]:
+    """Load the derived files used by the minispect spectral estimate.
 
     Returns:
-        A (10, n_wavelengths) sensitivity matrix, with seven MS rows followed
-        by camera R, G, B, and a Boolean mask selecting wavelengths to fit.
-
-    Notes:
-        Each matrix row predicts one sensor reading from a candidate spectrum.
-        Camera sensitivities are interpolated onto the MS wavelength grid,
-        zeroed outside their measured range, and peak-normalized as in MATLAB.
-        The result is cached; callers must not modify these shared arrays.
-    """
-    # Numeric export of the canonical MATLAB table (cameraWls=T{:,1},
-    # cameraSens=[T.red,T.green,T.blue]); checked by the validation notebook.
-    camera: dict[str, Any] = scipy.io.loadmat(
-        _DATA_DIR / "IMX219_spectralSensitivity_numeric.mat"
-    )
-
-    # Interpolate each RGB sensitivity curve onto the same wavelengths as MS.
-    # axis=0 means interpolation follows wavelength rows, preserving three columns.
-    camera_t: np.ndarray = CubicSpline(
-        camera["cameraWls"].ravel(), camera["cameraSens"], axis=0
-    )(MS_SPECTRAL_WAVELENGTHS)
-
-    # Do not extrapolate camera sensitivity beyond its calibrated wavelength range.
-    camera_t[
-        (MS_SPECTRAL_WAVELENGTHS < camera["cameraWls"].min())
-        | (MS_SPECTRAL_WAVELENGTHS > camera["cameraWls"].max())
-    ] = 0
-
-    # Normalize each camera channel independently so its peak sensitivity is one.
-    camera_t /= camera_t.max(axis=0)
-
-    # Stack the sensor curves in exactly the order used for the observed readings.
-    model: np.ndarray = np.vstack((
-        MS_SPECTRAL_SENSITIVITY[:MS_JOINT_CHANNEL_COUNT], camera_t.T,
-    ))
-
-    # Fit only the wavelengths strictly inside the requested range.
-    lower_nm, upper_nm = wavelength_range_nm
-    active_wavelengths: np.ndarray = (MS_SPECTRAL_WAVELENGTHS > lower_nm) & (MS_SPECTRAL_WAVELENGTHS < upper_nm)
-    if not np.any(active_wavelengths):
-        raise ValueError(f"No calibrated wavelengths lie inside {wavelength_range_nm} nm.")
-
-    return model, active_wavelengths
-
-
-@lru_cache(maxsize=1)
-def _load_photoreceptor_calibration() -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Load the photopic and melanopic calibration shared by all MS chunks.
-
-    Returns:
-        Photopic and melanopic wavelength weights, followed by their scale factors.
-    """
-    calibration: dict[str, Any] = scipy.io.loadmat(
-        _DERIVED_CALIBRATION_DIR / "sensorToPhotoreceptorMatrix.mat"
-    )
-    photopic_weights: np.ndarray = np.asarray(calibration["T_xyz_minispect"], dtype=float)[1]
-    melanopic_weights: np.ndarray = np.asarray(calibration["T_mel_minispect"], dtype=float).reshape(-1)
-    assert photopic_weights.shape == (MS_SPECTRAL_WAVELENGTHS.size,), "Photopic calibration must match the spectrum wavelength grid."
-    assert melanopic_weights.shape == photopic_weights.shape, "Melanopic calibration must match the spectrum wavelength grid."
-
-    photopic_scale: float = float(calibration["Km_photo"].item())
-    melanopic_scale: float = float(calibration["Km_mel"].item())
-    return photopic_weights, melanopic_weights, photopic_scale, melanopic_scale
-
-
-def estimate_joint_radiance_spectrum(
-    minispect_values: np.ndarray,
-    camera_rgb_radiance: np.ndarray,
-    base_alpha: float = MS_JOINT_BASE_ALPHA,
-    reference_intensity: float = MS_JOINT_REFERENCE_INTENSITY,
-    beta: float = MS_JOINT_BETA,
-    solver_tolerance: float = MS_JOINT_SOLVER_TOLERANCE,
-    solver_max_iterations: int = MS_JOINT_SOLVER_MAX_ITERATIONS,
-    wavelength_range_nm: tuple[float, float] = MS_JOINT_WAVELENGTH_RANGE_NM,
-) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, float | np.ndarray, float | np.ndarray, np.ndarray]:
-    """Match estimateJointRadianceSpectrum using spatial/temporal RGB means.
-
-    Args:
-        minispect_values: One raw MS reading shaped (channels,) or a buffer
-            shaped (readings, channels). The first seven channels enter the fit.
-        camera_rgb_radiance: Calibrated camera RGB means shaped (3,) for one
-            reading or (readings, 3) for a buffer, aligned with the MS readings.
-        base_alpha: Base strength of the spectrum's smoothness penalty.
-        reference_intensity: Reference signal used to increase smoothing for
-            dimmer readings. Defaults match the MATLAB implementation.
-        beta: Strength of the penalty on the spectrum's squared magnitude.
-        solver_tolerance: Numerical convergence tolerance for bounded least squares.
-        solver_max_iterations: Maximum iterations per reading. At the cap, use the solver's final spectrum.
-        wavelength_range_nm: Exclusive fit limits in nanometers. Wavelengths outside
-            the interval stay zero on the returned calibration grid.
-
-    Returns:
-        Six outputs in MATLAB order: spectrum, S, photopic illuminance in lux,
-        melanopic EDI in lux, residual norm, and signed sensor residuals.
-        S is [start_nm, step_nm, wavelength_count]. A single reading returns a
-        one-dimensional spectrum, scalar lux/EDI/norm, and ten residuals.
-        Buffered input adds a leading reading axis, except to the shared S array.
+        A dictionary (shared: do not modify its arrays) with
+        sensitivity_wl (801,), sensitivity (10, 801) peak-normalized,
+        weights (10,) log10 counts per W/m^2/sr, rel_err (10,),
+        saturation_count, wl (145,) prior grid in nm, mu (145, 2),
+        sigma (145, 145, 2), classes, forward (10, 145) sensitivity times
+        the grid step, ybar and smel (145,) photopic and melanopic weights
+        times the step, km_photo, km_mel, and per-file provenance
+        (weights_file, weights_created, weights_hash, prior_file,
+        prior_created, prior_hash).
 
     Raises:
-        ValueError: MS or RGB shapes are incompatible, or calibrated measurements
-            are nonfinite or negative.
-        RuntimeError: The solver fails for a reason other than reaching the iteration cap.
-        AssertionError: Photoreceptor calibration does not match the wavelength grid.
-
-    Notes:
-        Spatial and temporal RGB means are sufficient; full camera images are
-        not required. The solver balances measurement agreement, smoothness,
-        and small spectral magnitude, subject to nonnegative spectral values.
-        Lux and melanopic EDI are calculated from the resulting joint spectrum,
-        using sensorToPhotoreceptorMatrix.mat. They are not independent MS-only
-        estimates. A zero measurement vector returns a zero spectrum and outputs.
+        FileNotFoundError: A derived file is missing; run the MATLAB define
+            routines (defineAllScript).
     """
-    # Convert inputs once, retaining whether the caller supplied one reading.
-    ms_counts: np.ndarray = np.asarray(minispect_values, dtype=np.float64)
-    camera_rgb: np.ndarray = np.asarray(camera_rgb_radiance, dtype=np.float64)
-    single_reading: bool = ms_counts.ndim == 1
+    for path in (MS_SENSITIVITY_FILE, MS_WEIGHTS_FILE, MS_PRIOR_FILE, MS_PHOTORECEPTOR_FILE):
+        if not path.is_file():
+            raise FileNotFoundError(f"{path} not found; create it with the MATLAB define routines (defineAllScript).")
 
-    if ms_counts.ndim not in (1, 2):
-        raise ValueError(f"MS readings must be one- or two-dimensional; got {ms_counts.shape}.")
+    sensitivity_data: dict[str, Any] = scipy.io.loadmat(MS_SENSITIVITY_FILE)
+    sensitivity_wl: np.ndarray = np.asarray(sensitivity_data["miniSpectWls"], dtype=np.float64).reshape(-1)
+    sensitivity: np.ndarray = np.asarray(sensitivity_data["miniSpectT"], dtype=np.float64)
+    sensitivity = sensitivity / sensitivity.max(axis=1, keepdims=True)
 
-    if ms_counts.shape[-1] < MS_JOINT_CHANNEL_COUNT:
-        raise ValueError(f"MS readings need at least seven channels; got {ms_counts.shape}.")
+    weights_data: dict[str, Any] = scipy.io.loadmat(MS_WEIGHTS_FILE)
+    prior_data: dict[str, Any] = scipy.io.loadmat(MS_PRIOR_FILE)
+    photoreceptor: dict[str, Any] = scipy.io.loadmat(MS_PHOTORECEPTOR_FILE)
 
-    expected_rgb_shape: tuple[int, ...] = (3,) if single_reading else (len(ms_counts), 3)
-    if camera_rgb.shape != expected_rgb_shape:
-        raise ValueError(f"Camera RGB means must have shape {expected_rgb_shape}; got {camera_rgb.shape}.")
+    wl: np.ndarray = np.asarray(prior_data["wl"], dtype=np.float64).reshape(-1)
+    step: float = float(wl[1] - wl[0])
 
-    # Give a single reading one row so the solver can process it like a buffer.
-    if single_reading:
-        ms_counts = ms_counts.reshape(1, -1)
-        camera_rgb = camera_rgb.reshape(1, 3)
+    def to_grid(values: np.ndarray) -> np.ndarray:
+        # Linear interpolation, zero outside the table (as MATLAB interp1(..., "linear", 0)).
+        return np.interp(wl, sensitivity_wl, values, left=0.0, right=0.0)
 
-    # Convert the seven raw MS channels to integrated radiance, then append RGB.
-    # Each row now contains the ten observations the spectrum must explain.
-    calibrated_ms: np.ndarray = (
-        ms_counts[:, :MS_JOINT_CHANNEL_COUNT]
-        / 10 ** MS_RADIANCE_WEIGHTS[:MS_JOINT_CHANNEL_COUNT]
+    forward: np.ndarray = np.vstack([to_grid(row) for row in sensitivity]) * step
+    ybar: np.ndarray = to_grid(np.asarray(photoreceptor["T_xyz_minispect"], dtype=np.float64)[1]) * step
+    smel: np.ndarray = to_grid(np.asarray(photoreceptor["T_mel_minispect"], dtype=np.float64).reshape(-1)) * step
+
+    return {
+        "sensitivity_wl": sensitivity_wl,
+        "sensitivity": sensitivity,
+        "weights": np.asarray(weights_data["weights"], dtype=np.float64).reshape(-1),
+        "rel_err": np.asarray(weights_data["relErr"], dtype=np.float64).reshape(-1),
+        "saturation_count": float(np.asarray(weights_data["saturationCount"]).item()),
+        "wl": wl,
+        "S": np.array([wl[0], step, wl.size], dtype=np.float64),
+        "mu": np.asarray(prior_data["mu"], dtype=np.float64),
+        "sigma": np.asarray(prior_data["Sigma"], dtype=np.float64),
+        "classes": tuple(str(np.asarray(name).squeeze()) for name in np.asarray(prior_data["classes"]).reshape(-1)),
+        "forward": forward,
+        "ybar": ybar,
+        "smel": smel,
+        "km_photo": float(np.asarray(photoreceptor["Km_photo"]).item()),
+        "km_mel": float(np.asarray(photoreceptor["Km_mel"]).item()),
+        "weights_file": f"derived/{MS_WEIGHTS_FILE.name}",
+        "weights_created": _mat_text(weights_data.get("created", "")),
+        "weights_hash": file_sha256(MS_WEIGHTS_FILE),
+        "prior_file": f"derived/{MS_PRIOR_FILE.name}",
+        "prior_created": _mat_text(prior_data.get("created", "")),
+        "prior_hash": file_sha256(MS_PRIOR_FILE),
+    }
+
+
+def estimate_minispect_radiance_spectrum(
+    counts: np.ndarray,
+    calibration: dict[str, Any] | None = None,
+    channels: Iterable[str] = MS_CHANNEL_NAMES,
+    rel_err: np.ndarray | None = None,
+    ridge: float = MS_ESTIMATOR_RIDGE,
+    scale_sd: float = MS_ESTIMATOR_SCALE_SD,
+) -> dict[str, np.ndarray]:
+    """Estimate each reading's radiance spectrum from the minispect counts alone.
+
+    Python twin of estimateMinispectRadianceSpectrum.m (see its help for the
+    model). Per reading and prior class c (daylight, electric), the spectrum
+    L >= 0 on 380-1100 nm (5 nm) minimizes
+
+        sum_i ((A_i L - y_i) / sigma_i)^2 + (L - s mu_c)' (s^2 S_c)^-1 (L - s mu_c),
+
+    y = counts / 10**weights, sigma_i = y_i sqrt(rel_err_i^2 + 1 / counts_i),
+    S_c = Sigma_c + scale_sd^2 mu_c mu_c' + ridge mean(diag(Sigma_c)) I, with
+    the level s started from the least-squares scale of A mu_c on the used
+    F1-F7 channels and updated twice to the solution's sum over 380-780 nm.
+    The class with the larger Gaussian evidence is kept. Channels with
+    0 < counts < saturation_count are used; readings with fewer than three
+    usable channels are NaN.
+
+    Args:
+        counts: (n, >=10) raw counts; the first ten columns are F1-F8, Clear, NIR.
+        calibration: From load_minispect_calibration (default), or a dictionary
+            with the same keys (for example to test against a fixture).
+        channels: Channels that may enter the fit (default all ten).
+        rel_err: (10,) relative errors (default: the weights file's).
+        ridge: Covariance ridge, as a fraction of the mean variance.
+        scale_sd: Prior SD of the overall level, relative to the level.
+
+    Returns:
+        Dictionary of per-reading arrays: radiance (n, 145) W/m^2/sr/nm, lux,
+        melanopic_edi, scale (radiance summed over 380-780 nm), class_index
+        (1 daylight, 2 electric, 0 not fitted), class_prob (n, 2),
+        predicted_counts (n, 10), used_channels (n, 10) bool,
+        near_ir_fraction (radiance above 780 nm / total), prior_distance
+        (Mahalanobis distance of the shape from its class); and S (3,).
+    """
+    cal: dict[str, Any] = load_minispect_calibration() if calibration is None else calibration
+    # numpy with Apple's Accelerate BLAS raises spurious divide/overflow
+    # warnings from ordinary matrix products, so floating-point warnings are
+    # silenced here; unusable readings come out NaN by construction.
+    with np.errstate(all="ignore"):
+        return _estimate_minispect_radiance_spectrum(counts, cal, channels, rel_err, ridge, scale_sd)
+
+
+def _estimate_minispect_radiance_spectrum(
+    counts: np.ndarray,
+    cal: dict[str, Any],
+    channels: Iterable[str],
+    rel_err: np.ndarray | None,
+    ridge: float,
+    scale_sd: float,
+) -> dict[str, np.ndarray]:
+    """Body of estimate_minispect_radiance_spectrum (see there)."""
+    values: np.ndarray = np.atleast_2d(np.asarray(counts, dtype=np.float64))
+    n_channels: int = len(MS_CHANNEL_NAMES)
+    if values.shape[1] < n_channels:
+        raise ValueError(f"Minispect counts need {n_channels} channels; got shape {values.shape}.")
+    values = values[:, :n_channels]
+    n_readings: int = len(values)
+
+    weights: np.ndarray = np.asarray(cal["weights"], dtype=np.float64)
+    errors: np.ndarray = np.asarray(cal["rel_err"] if rel_err is None else rel_err, dtype=np.float64)
+    forward: np.ndarray = cal["forward"]
+    mu: np.ndarray = cal["mu"]
+    wl: np.ndarray = cal["wl"]
+    n_wl: int = wl.size
+    visible: np.ndarray = wl <= 780
+    n_classes: int = mu.shape[1]
+
+    # Per class: the level-free prior covariance and the inverse of its lower Cholesky factor.
+    prior_cov: list[np.ndarray] = []
+    prior_rows: list[np.ndarray] = []
+    for class_index in range(n_classes):
+        sigma: np.ndarray = cal["sigma"][:, :, class_index]
+        cov: np.ndarray = (
+            sigma + scale_sd ** 2 * np.outer(mu[:, class_index], mu[:, class_index])
+            + ridge * np.mean(np.diag(sigma)) * np.eye(n_wl)
+        )
+        prior_cov.append(cov)
+        prior_rows.append(scipy.linalg.solve_triangular(np.linalg.cholesky(cov), np.eye(n_wl), lower=True))
+
+    y: np.ndarray = values / 10.0 ** weights
+    allowed: np.ndarray = np.isin(np.array(MS_CHANNEL_NAMES), list(channels))
+    used: np.ndarray = (
+        (values < cal["saturation_count"]) & (values > 0) & np.isfinite(y) & allowed
     )
-    measurements: np.ndarray = np.concatenate((calibrated_ms, camera_rgb), axis=1)
+    narrow: np.ndarray = np.arange(7)   # F1-F7
 
-    if not np.all(np.isfinite(measurements)):
-        raise ValueError("Joint radiance measurements contain nonfinite values.")
+    radiance: np.ndarray = np.full((n_readings, n_wl), np.nan)
+    scale: np.ndarray = np.full(n_readings, np.nan)
+    class_out: np.ndarray = np.zeros(n_readings, dtype=np.int8)
+    class_prob: np.ndarray = np.full((n_readings, n_classes), np.nan)
+    prior_distance: np.ndarray = np.full(n_readings, np.nan)
 
-    if np.any(measurements < 0):
-        raise ValueError("Joint radiance measurements contain negative values.")
-
-    # Reuse the calibrated model across readings and recording chunks.
-    model: np.ndarray
-    active_wavelengths: np.ndarray
-    model, active_wavelengths = _joint_radiance_model(wavelength_range_nm)
-    spectra: np.ndarray = np.zeros((len(ms_counts), model.shape[1]))
-    channel_count: int = model.shape[0]
-    errors: np.ndarray = np.empty((len(ms_counts), channel_count))
-
-    # Eliminate fixed-zero variables: scipy requires strictly unequal bounds.
-    forward: np.ndarray = model[:, active_wavelengths]
-    derivative: np.ndarray = MS_RADIANCE_SECOND_DERIVATIVE[:, active_wavelengths]
-
-    # The derivative rows penalize curvature; identity rows penalize magnitude.
-    # Both penalties target zero, whereas sensor rows target the measured values.
-    shrinkage: np.ndarray = np.sqrt(beta) * np.eye(np.count_nonzero(active_wavelengths))
-    target: np.ndarray = np.zeros(
-        forward.shape[0] + derivative.shape[0] + shrinkage.shape[0]
-    )
-
-    # Allocate the augmented system once per buffer; only smoothness changes.
-    system: np.ndarray = np.vstack((forward, derivative, shrinkage))
-
-    index: int
-    observed: np.ndarray
-    for index, observed in enumerate(measurements):
-        # With no signal, the all-zero spectrum exactly satisfies all three goals.
-        if not np.any(observed):
-            errors[index] = 0
+    for reading in range(n_readings):
+        u: np.ndarray = used[reading]
+        if np.count_nonzero(u) < MS_ESTIMATOR_MIN_CHANNELS:
             continue
+        y_k: np.ndarray = y[reading]
+        sig: np.ndarray = y_k * np.sqrt(errors ** 2 + 1.0 / np.maximum(values[reading], 1.0))
+        u_narrow: np.ndarray = narrow[u[narrow]]
+        if u_narrow.size == 0:
+            u_narrow = np.flatnonzero(u)
+        a_used: np.ndarray = forward[u]
+        data_rows: np.ndarray = a_used / sig[u, None]
+        data_target: np.ndarray = y_k[u] / sig[u]
 
-        # Dim readings receive stronger smoothing. Epsilon prevents division by zero.
-        alpha: float = float(
-            base_alpha * reference_intensity / (observed.mean() + np.finfo(float).eps)
-        )
+        log_evidence: np.ndarray = np.full(n_classes, -np.inf)
+        fits: list[np.ndarray | None] = [None] * n_classes
+        levels: np.ndarray = np.full(n_classes, np.nan)
+        for class_index in range(n_classes):
+            mu_c: np.ndarray = mu[:, class_index]
+            a_mu: np.ndarray = forward[u_narrow] @ mu_c
+            level: float = float(a_mu @ y_k[u_narrow] / (a_mu @ a_mu))
+            if not level > 0:
+                continue
+            rows: np.ndarray = prior_rows[class_index]
+            prior_target: np.ndarray = rows @ mu_c
+            spectrum: np.ndarray | None = None
+            for _ in range(MS_ESTIMATOR_PASSES):
+                system: np.ndarray = np.vstack((data_rows, rows / level))
+                target: np.ndarray = np.concatenate((data_target, prior_target))
+                spectrum, _ = scipy.optimize.nnls(system, target, maxiter=50 * n_wl)
+                level = float(spectrum[visible].sum())
+                if not level > 0:
+                    break
+            if not level > 0 or spectrum is None:
+                continue
+            fits[class_index] = spectrum
+            levels[class_index] = level
+            cov_y: np.ndarray = level ** 2 * (a_used @ prior_cov[class_index] @ a_used.T) + np.diag(sig[u] ** 2)
+            residual: np.ndarray = y_k[u] - a_used @ (level * mu_c)
+            chol: np.ndarray = np.linalg.cholesky(cov_y)
+            whitened: np.ndarray = scipy.linalg.solve_triangular(chol, residual, lower=True)
+            log_evidence[class_index] = -0.5 * (whitened @ whitened + 2.0 * np.sum(np.log(np.diag(chol))))
 
-        # Update only the smoothness rows; sensor and shrinkage rows are unchanged.
-        np.multiply(
-            derivative, np.sqrt(alpha),
-            out=system[channel_count:channel_count + len(derivative)],
-        )
-        target[:channel_count] = observed
+        if np.all(np.isinf(log_evidence)):
+            continue
+        best: int = int(np.argmax(log_evidence))
+        prob: np.ndarray = np.exp(log_evidence - log_evidence[best])
+        class_prob[reading] = prob / prob.sum()
+        class_out[reading] = best + 1
+        radiance[reading] = fits[best]
+        scale[reading] = levels[best]
+        prior_distance[reading] = np.linalg.norm(prior_rows[best] @ (radiance[reading] / scale[reading] - mu[:, best]))
 
-        # Fit the active wavelengths with a nonnegative lower bound and no upper bound.
-        fit: OptimizeResult = lsq_linear(
-            system, target, bounds=(0, np.inf),
-            tol=solver_tolerance, max_iter=solver_max_iterations,
-        )
-        # SciPy status 0 returns the final estimate at the iteration cap.
-        if not fit.success and fit.status != 0:
-            raise RuntimeError(
-                f"Joint spectral fit failed at reading {index}: {fit.message}"
-            )
-
-        # Restore the complete spectrum, leaving excluded wavelengths at zero.
-        # Residuals compare measurements with predictions, excluding penalty rows.
-        spectra[index, active_wavelengths] = fit.x
-        errors[index] = observed - model @ spectra[index]
-
-    # Convert the fitted spectra using Geoff's wavelength-matched photoreceptor
-    # sensitivities. These already share the MS sampling grid; pi converts the
-    # scene radiance estimate to irradiance, matching the MATLAB implementation.
-    photopic_weights, melanopic_weights, photopic_scale, melanopic_scale = _load_photoreceptor_calibration()
-    illuminance_lux: np.ndarray = photopic_scale * (spectra @ photopic_weights * np.pi)
-    melanopic_edi: np.ndarray = melanopic_scale * (spectra @ melanopic_weights * np.pi)
-
-    # One Euclidean norm summarizes the ten measurement residuals for each reading.
-    # This is not the solver's augmented objective, which also includes penalties.
-    residual_norms: np.ndarray = np.linalg.norm(errors, axis=1)
-
-    # Restore the caller's single-reading or buffer shape.
-    if single_reading:
-        return (
-            spectra[0], MS_SPECTRAL_SAMPLING.copy(),
-            float(illuminance_lux[0]), float(melanopic_edi[0]),
-            float(residual_norms[0]), errors[0],
-        )
-
-    return (
-        spectra, MS_SPECTRAL_SAMPLING.copy(), illuminance_lux,
-        melanopic_edi, residual_norms, errors,
-    )
-
-
-def estimate_radiance_spectrum_form_ms(
-    minispect_values: np.ndarray,
-    visualize_results: bool = False,
-    base_alpha: float = MS_RADIANCE_REGULARIZATION_BASE_ALPHA,
-    reference_intensity: float = MS_RADIANCE_REGULARIZATION_REFERENCE_INTENSITY,
-    solver_max_iterations: int = 5000,
-) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, np.ndarray]:
-    """Estimate spectral radiance from the ten calibrated AS7341 channels.
-
-    Args:
-        minispect_values: Raw counts for one reading or a (readings, channels) buffer.
-            The first ten columns contain F1-F8, Clear and NIR.
-        visualize_results: Plot the reconstructed spectrum and fit for a single reading.
-        base_alpha: Base strength of the smoothness penalty.
-        reference_intensity: Reference signal for scaling the penalty by reading intensity.
-        solver_max_iterations: Maximum bounded least-squares iterations per reading.
-
-    Returns:
-        Spectrum, wavelength sampling [start_nm, step_nm, count], residual norm and
-        per-channel residuals. Buffered results have a leading reading axis except
-        for the shared wavelength sampling.
-
-    Raises:
-        ValueError: The input dimensions or channel count are incompatible.
-        RuntimeError: The spectral fit fails to converge.
-    """
-    # Retrieve the number of calibrated channels from the sensitivity matrix.
-    n_channels: int = MS_SPECTRAL_SENSITIVITY.shape[0]
-
-    # Convert the input to a floating-point array so that the same calculations
-    # work for lists, integer sensor values, and floating-point sensor values.
-    values: np.ndarray = np.asarray(minispect_values, dtype=np.float64)
-
-    # A single reading has one dimension and a buffer of readings has two.
-    # Reject other shapes because it is unclear which axis contains channels.
-    if(values.ndim not in (1, 2)):
-        raise ValueError(
-            "Minispect values must be one reading shaped (n_channels,) or a "
-            f"buffer shaped (n_readings, n_channels). Got shape {values.shape}."
-        )
-
-    # Record the original input form so that we can return the matching output
-    # form after performing all calculations with a two-dimensional buffer.
-    is_single_reading: bool = values.ndim == 1
-
-    # As with the image transformations, visualization is only supported for
-    # one reading so that each plotted line and marker has a clear meaning.
-    if(visualize_results is True):
-        assert is_single_reading, (
-            "Radiance-spectrum visualization only supports a single reading "
-            f"with shape (n_channels,). Got shape {values.shape}."
-        )
-
-    # Add a leading reading axis to a single reading. A supplied buffer already
-    # has this shape and can pass through unchanged.
-    values_buffer: np.ndarray = values
-    if is_single_reading:
-        values_buffer = values.reshape(1, -1)
-
-    # Confirm that every reading contains all ten calibrated AS7341 channels.
-    if(values_buffer.shape[1] < n_channels):
-        raise ValueError(
-            f"Each minispect reading must contain at least {n_channels} channels. "
-            f"Got shape {values.shape}."
-        )
-
-    # Keep only the ten modeled channels. This also ignores any extra values in
-    # each reading in the same way as the MATLAB implementation.
-    selected_values: np.ndarray = values_buffer[:, :n_channels]
-
-    # The NIR calibration measurement does not provide enough leverage to
-    # estimate its channel weight reliably. Match the MATLAB implementation by
-    # replacing it with the mean of the other nine channel weights.
-    radiance_weights: np.ndarray = MS_RADIANCE_WEIGHTS.copy()
-    radiance_weights[9] = np.mean(radiance_weights[:9])
-
-    # Convert raw channel counts to calibrated integrated radiance by dividing
-    # each channel by its fitted radiance calibration scale.
-    calibrated_radiance_buffer: np.ndarray = (
-        selected_values / np.power(10.0, radiance_weights)
-    )
-
-    # Retrieve the number of wavelength bins in each reconstructed spectrum.
-    n_wavelengths: int = MS_SPECTRAL_WAVELENGTHS.size
-
-    # Allocate one output spectrum for every input reading.
-    spectral_radiance_buffer: np.ndarray = np.empty(
-        (values_buffer.shape[0], n_wavelengths), dtype=np.float64
-    )
-
-    # Allocate one residual norm for every reconstructed input reading.
-    f_val_buffer: np.ndarray = np.empty(values_buffer.shape[0], dtype=np.float64)
-
-    # Allocate the signed per-channel residuals for every input reading.
-    fit_errors_buffer: np.ndarray = np.empty(
-        (values_buffer.shape[0], n_channels), dtype=np.float64
-    )
-
-    # The regularization rows target a second derivative of zero, which favors
-    # a smoothly changing spectrum without forcing its absolute level to zero.
-    regularization_target: np.ndarray = np.zeros(n_wavelengths - 2, dtype=np.float64)
-
-    # Reconstruct each reading independently because its signal level controls
-    # the amount of smoothing applied to that reading.
-    for reading_idx, calibrated_radiance in enumerate(calibrated_radiance_buffer):
-        # Apply stronger smoothing to dim, noisy readings and less smoothing to
-        # bright readings. Epsilon prevents division by zero for a dark sample.
-        alpha: float = base_alpha * (
-            reference_intensity
-            / (np.mean(calibrated_radiance) + np.finfo(np.float64).eps)
-        )
-
-        # Stack the sensor forward model above the weighted smoothness model so
-        # that both requirements can be solved in one least-squares problem.
-        system_matrix: np.ndarray = np.vstack(
-            (
-                MS_SPECTRAL_SENSITIVITY,
-                np.sqrt(alpha) * MS_RADIANCE_SECOND_DERIVATIVE,
-            )
-        )
-
-        # Pair the measured channel radiances with the zero-curvature targets.
-        target: np.ndarray = np.concatenate(
-            (calibrated_radiance, regularization_target)
-        )
-
-        # Solve for a nonnegative spectrum because physical radiance cannot be
-        # negative. The larger iteration limit accommodates difficult samples.
-        fit = lsq_linear(
-            system_matrix,
-            target,
-            bounds=(0.0, np.inf),
-            max_iter=solver_max_iterations,
-        )
-
-        # Stop with the reading index if the numerical solver cannot converge.
-        if(not fit.success):
-            raise RuntimeError(
-                f"Spectral radiance reconstruction failed for reading "
-                f"{reading_idx}: {fit.message}"
-            )
-
-        # Store this reconstructed spectrum in its corresponding buffer row.
-        spectral_radiance_buffer[reading_idx] = fit.x
-
-        # Pass the reconstructed spectrum through the sensor model and measure
-        # the Euclidean distance from the calibrated observations, matching the
-        # fVal calculation in the MATLAB implementation.
-        predicted_radiance: np.ndarray = MS_SPECTRAL_SENSITIVITY @ fit.x
-        fit_errors_buffer[reading_idx] = (
-            calibrated_radiance - predicted_radiance
-        )
-        f_val_buffer[reading_idx] = np.linalg.norm(
-            fit_errors_buffer[reading_idx]
-        )
-
-    # Remove the temporary reading axis for a single input while preserving it
-    # for a buffer, matching the input/output convention of the image tools.
-    spectral_radiance: np.ndarray = (
-        spectral_radiance_buffer[0]
-        if is_single_reading
-        else spectral_radiance_buffer
-    )
-
-    # Return a scalar residual for one reading or one residual per buffer row.
-    f_val: float | np.ndarray = (
-        float(f_val_buffer[0])
-        if is_single_reading
-        else f_val_buffer
-    )
-
-    # Remove the temporary reading axis for a single input while preserving it
-    # for a buffer, matching the spectral-radiance output convention.
-    fit_errors: np.ndarray = (
-        fit_errors_buffer[0]
-        if is_single_reading
-        else fit_errors_buffer
-    )
-
-    # Generate the two diagnostic plots from the MATLAB implementation when
-    # visualization was requested for a single reading.
-    if(visualize_results is True):
-        # Select the only calibrated reading from the internal buffer.
-        calibrated_radiance: np.ndarray = calibrated_radiance_buffer[0]
-
-        # Create the first figure for the reconstructed continuous spectrum.
-        _, spectrum_axis = plt.subplots()
-
-        # Plot the estimated spectral radiance at every modeled wavelength.
-        spectrum_axis.plot(
-            MS_SPECTRAL_WAVELENGTHS,
-            spectral_radiance,
-            color="blue",
-            linewidth=2,
-            label="Reconstructed Spectrum",
-        )
-
-        # Convert each integrated channel measurement to an effective mean
-        # radiance for display alongside the continuous reconstruction.
-        effective_mean_radiance: np.ndarray = calibrated_radiance / np.sum(
-            MS_SPECTRAL_SENSITIVITY, axis=1
-        )
-
-        # Locate the wavelength at which each sensor channel is most sensitive.
-        peak_indices: np.ndarray = np.argmax(MS_SPECTRAL_SENSITIVITY, axis=1)
-
-        # Plot each effective channel measurement at its peak wavelength.
-        spectrum_axis.plot(
-            MS_SPECTRAL_WAVELENGTHS[peak_indices],
-            effective_mean_radiance,
-            "ro",
-            markersize=8,
-            markerfacecolor="red",
-            label="Effective Mean Measurement",
-        )
-
-        # Draw each normalized channel sensitivity behind the data to show the
-        # wavelength region that contributed to each measurement.
-        for sensitivity in MS_SPECTRAL_SENSITIVITY:
-            spectrum_axis.plot(
-                MS_SPECTRAL_WAVELENGTHS,
-                sensitivity * np.max(effective_mean_radiance),
-                linestyle="--",
-                color=(0.7, 0.7, 0.7, 0.5),
-            )
-
-        # Match the limits, labels, title, grid, and legend of the MATLAB plot.
-        spectrum_axis.set_xlim(400, 1000)
-        spectrum_axis.set_xlabel("Wavelength (nm)")
-        spectrum_axis.set_ylabel("Spectral Radiance")
-        spectrum_axis.set_title("Environmental Spectrum Reconstruction")
-        spectrum_axis.grid(True)
-        spectrum_axis.legend(loc="best")
-
-        # Create the second figure to check how closely the reconstruction
-        # reproduces the calibrated channel measurements.
-        _, verification_axis = plt.subplots()
-
-        # Pass the estimated spectrum back through the sensor forward model.
-        predicted_radiance: np.ndarray = MS_SPECTRAL_SENSITIVITY @ spectral_radiance
-
-        # Use one-based channel numbers to match the MATLAB figure.
-        channel_indices: np.ndarray = np.arange(1, n_channels + 1)
-
-        # Place measured and predicted bars next to one another at each channel.
-        bar_width: float = 0.4
-        verification_axis.bar(
-            channel_indices - bar_width / 2,
-            calibrated_radiance,
-            width=bar_width,
-            label="Measured (y)",
-        )
-        verification_axis.bar(
-            channel_indices + bar_width / 2,
-            predicted_radiance,
-            width=bar_width,
-            label="Predicted (A*x_est)",
-        )
-
-        # Label and format the forward-model verification plot.
-        verification_axis.set_xlabel("Sensor Channel (1-8 Narrow, 9 Clear, 10 NIR)")
-        verification_axis.set_ylabel("Integrated Radiance (Dot Product)")
-        verification_axis.set_title("Verification: Measured vs. Predicted Integrated Radiance")
-        verification_axis.grid(True)
-        verification_axis.legend(loc="upper left")
-
-        # Display both completed diagnostic figures.
-        plt.show()
-
-    # Return a copy of the sampling descriptor so callers cannot accidentally
-    # modify the module-level calibration constant.
-    return spectral_radiance, MS_SPECTRAL_SAMPLING.copy(), f_val, fit_errors
+    predicted: np.ndarray = radiance @ forward.T
+    near_ir: np.ndarray = radiance[:, ~visible].sum(axis=1) / radiance.sum(axis=1)
+    return {
+        "radiance": radiance,
+        "S": np.asarray(cal["S"], dtype=np.float64).copy(),
+        "lux": cal["km_photo"] * np.pi * (radiance @ cal["ybar"]),
+        "melanopic_edi": cal["km_mel"] * np.pi * (radiance @ cal["smel"]),
+        "scale": scale,
+        "class_index": class_out,
+        "class_prob": class_prob,
+        "predicted_y": predicted,
+        "predicted_counts": predicted * 10.0 ** weights,
+        "used_channels": used,
+        "near_ir_fraction": near_ir,
+        "prior_distance": prior_distance,
+    }
 
 
 def _write_illuminance_channel_diagnostics(output_path: str | os.PathLike[str], matlab_diagnostics: Any, timestamps: np.ndarray | None) -> None:

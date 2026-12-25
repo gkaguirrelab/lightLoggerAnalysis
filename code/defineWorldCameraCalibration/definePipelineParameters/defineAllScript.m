@@ -17,8 +17,10 @@ defineAprilTagSize
 % defineVergenceBiasPrior -- reads intermediate files (scene video, eye data); slow, rerun as recordings arrive
 defineAGCToIntegratedRadianceViaMacbeth
 defineSensorToConeMapping
-defineMinispectRadianceWeights
 defineSensorToPhotoreceptorMatrix
+defineMinispectSensitivity       % derived/ASM7341_spectralSensitivity_numeric.mat
+defineMinispectRadianceWeights   % needs the sensitivity file
+defineMinispectSpectralPrior     % needs Psychtoolbox-3.0.19.16 on the path
 
 % We can define the AGC -> integrated radiance conversion using either:
 %{
