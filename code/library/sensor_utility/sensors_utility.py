@@ -1357,34 +1357,45 @@ def update_ms_processed(
     force: bool = False,
     compression_level: int = 4,
     log: "TimingLog | None" = None,
+    local_staging_dir: str | Path | None = DEFAULT_LOCAL_STAGING_DIR,
 ) -> list[Path]:
-    """Recompute the MS results of finished processed files in place.
+    """Recompute the MS results of finished processed files.
 
     For each file that is not current (ms_processed_status), or every file with
     force=True: read GKA/MSProcessed/counts, run the minispect estimate, and
     replace only GKA/MSProcessed and metadata/GKA/MSProcessed. Counts, time
     vectors and the camera-window bookkeeping are copied unchanged; every other
-    group (world frames, eye data, IMU) is untouched, so a file is updated in
-    seconds. Files that share their counts (processed_foveated.hdf5 and
-    processed_median.hdf5 of one recording) are fitted once.
+    group (world frames, eye data, IMU) is untouched. Files that share their
+    counts (processed_foveated.hdf5 and processed_median.hdf5 of one recording)
+    are fitted once.
 
-    Safety: the root completed attribute is FALSE while the file is changed and
-    TRUE again at the end. The new groups are written under temporary names
-    and then renamed, so an interruption leaves either the old groups or the
-    new ones, and an incomplete file (which the batch rebuilds).
+    With a local_staging_dir (the default), the file is never opened for
+    writing at its own path, which on the NAS may be locked by cloud sync:
+    it is copied into a temporary folder there, updated, and sent back with
+    copy_to_nas in one sequential copy over the original. If that copy fails,
+    the updated local file (complete, world data included) is kept in
+    COPY_FAILED_DIR and the error names it; the file at the final path may
+    then be partial and needs replacing from there. With local_staging_dir
+    None, the file is updated where it is.
+
+    Safety while updating: the root completed attribute is FALSE while the file
+    is changed and TRUE again at the end, and the new groups are written under
+    temporary names and then renamed.
 
     Args:
         processed_filepaths: One processed file or several.
         force: Update even if current.
         compression_level: Gzip level of the rewritten datasets.
-        log: Optional TimingLog for one line per file.
+        log: Optional TimingLog for one line per file (and the copy times).
+        local_staging_dir: Local folder for the working copy (default the
+            Desktop, as for processing), or None to update in place.
 
     Returns:
         The files that were updated.
 
     Raises:
         ValueError: A file is incomplete or lacks the MS groups to update from.
-        OSError: A file cannot be opened for writing.
+        OSError: A copy fails, local space is short, or a file cannot be written.
     """
     paths: list[Path] = (
         [Path(processed_filepaths)] if isinstance(processed_filepaths, (str, Path))
@@ -1396,49 +1407,81 @@ def update_ms_processed(
         current, reason = ms_processed_status(path)
         if current and not force:
             continue
+        if not _is_hdf5_complete(path):
+            raise ValueError(f"{path} is incomplete; rebuild it instead of updating it.")
         start: float = time.perf_counter()
-        with h5py.File(path, "r+") as processed_file:
-            if not bool(processed_file.attrs.get("completed", False)):
-                raise ValueError(f"{path} is incomplete; rebuild it instead of updating it.")
-            for group_path, name in _MS_KEPT_DATASETS:
-                if f"{group_path}/{name}" not in processed_file:
-                    raise ValueError(f"{path} lacks /{group_path}/{name}; cannot update the MS results in place.")
-            kept: dict[str, np.ndarray] = {
-                name: processed_file[f"{group_path}/{name}"][()] for group_path, name in _MS_KEPT_DATASETS
-            }
-            ms_offset_s: float = float(processed_file[MS_PROCESSED_METADATA_GROUP].attrs.get(
-                "msTimeOffsetS", ms_util.MS_TIME_OFFSET / 1000
-            ))
-
-            # Fit once per distinct set of counts.
-            key: str = hashlib.sha256(np.ascontiguousarray(kept["counts"]).tobytes()).hexdigest()
-            if key not in estimates:
-                estimates[key] = ms_util.estimate_minispect_radiance_spectrum(kept["counts"])
-            estimate: dict[str, np.ndarray] = estimates[key]
-
-            temporary_data: str = MS_PROCESSED_GROUP + "_updating"
-            temporary_metadata: str = MS_PROCESSED_METADATA_GROUP + "_updating"
-            processed_file.attrs["completed"] = False
-            processed_file.flush()
-            for temporary in (temporary_data, temporary_metadata):
-                if temporary in processed_file:
-                    del processed_file[temporary]
-            _write_ms_groups(
-                processed_file, kept, estimate, ms_offset_s=ms_offset_s,
-                compression_level=compression_level, updated_by="inPlace",
-                data_path=temporary_data, metadata_path=temporary_metadata,
-            )
-            processed_file.flush()
-            del processed_file[MS_PROCESSED_GROUP]
-            del processed_file[MS_PROCESSED_METADATA_GROUP]
-            processed_file.move(temporary_data, MS_PROCESSED_GROUP)
-            processed_file.move(temporary_metadata, MS_PROCESSED_METADATA_GROUP)
-            processed_file.attrs["completed"] = True
+        if local_staging_dir is None:
+            n_readings: int = _update_ms_groups_in_file(path, estimates, compression_level)
+        else:
+            with TemporaryDirectory(dir=local_staging_dir, prefix="temp_FLIC_msUpdate_") as staging:
+                local_path: Path = Path(staging) / path.name
+                size: int = path.stat().st_size
+                check_free_space(staging, int(size * 1.05), "Updating the MS results")
+                copy_start: float = time.perf_counter()
+                shutil.copyfile(path, local_path)
+                if local_path.stat().st_size != size:
+                    raise OSError(f"Copying {path} to {local_path} gave {local_path.stat().st_size} of {size} bytes")
+                if log is not None:
+                    elapsed: float = time.perf_counter() - copy_start
+                    log(f"copied {path.name} from {path.parent} ({size / 1e9:.1f} GB) in {elapsed:.0f} s "
+                        f"({size / 1e6 / max(elapsed, 1e-9):.0f} MB/s)")
+                n_readings = _update_ms_groups_in_file(local_path, estimates, compression_level)
+                copy_to_nas(local_path, path, log=log)
         updated.append(path)
         if log is not None:
-            log(f"MS updated in place: {path} ({reason}; {len(kept['counts'])} readings, "
+            log(f"MS updated: {path} ({reason}; {n_readings} readings, "
                 f"{time.perf_counter() - start:.0f} s)")
     return updated
+
+
+def _update_ms_groups_in_file(
+    path: Path,
+    estimates: dict[str, dict[str, np.ndarray]],
+    compression_level: int,
+) -> int:
+    """Replace the MS groups of one processed file where it is (see update_ms_processed).
+
+    estimates caches the fit per distinct set of counts (keyed by their hash),
+    so the files of one recording are fitted once. Returns the reading count.
+    """
+    with h5py.File(path, "r+") as processed_file:
+        if not bool(processed_file.attrs.get("completed", False)):
+            raise ValueError(f"{path} is incomplete; rebuild it instead of updating it.")
+        for group_path, name in _MS_KEPT_DATASETS:
+            if f"{group_path}/{name}" not in processed_file:
+                raise ValueError(f"{path} lacks /{group_path}/{name}; cannot update the MS results.")
+        kept: dict[str, np.ndarray] = {
+            name: processed_file[f"{group_path}/{name}"][()] for group_path, name in _MS_KEPT_DATASETS
+        }
+        ms_offset_s: float = float(processed_file[MS_PROCESSED_METADATA_GROUP].attrs.get(
+            "msTimeOffsetS", ms_util.MS_TIME_OFFSET / 1000
+        ))
+
+        # Fit once per distinct set of counts.
+        key: str = hashlib.sha256(np.ascontiguousarray(kept["counts"]).tobytes()).hexdigest()
+        if key not in estimates:
+            estimates[key] = ms_util.estimate_minispect_radiance_spectrum(kept["counts"])
+        estimate: dict[str, np.ndarray] = estimates[key]
+
+        temporary_data: str = MS_PROCESSED_GROUP + "_updating"
+        temporary_metadata: str = MS_PROCESSED_METADATA_GROUP + "_updating"
+        processed_file.attrs["completed"] = False
+        processed_file.flush()
+        for temporary in (temporary_data, temporary_metadata):
+            if temporary in processed_file:
+                del processed_file[temporary]
+        _write_ms_groups(
+            processed_file, kept, estimate, ms_offset_s=ms_offset_s,
+            compression_level=compression_level, updated_by="inPlace",
+            data_path=temporary_data, metadata_path=temporary_metadata,
+        )
+        processed_file.flush()
+        del processed_file[MS_PROCESSED_GROUP]
+        del processed_file[MS_PROCESSED_METADATA_GROUP]
+        processed_file.move(temporary_data, MS_PROCESSED_GROUP)
+        processed_file.move(temporary_metadata, MS_PROCESSED_METADATA_GROUP)
+        processed_file.attrs["completed"] = True
+    return len(kept["counts"])
 
 
 def _is_online_only(path: Path) -> bool:
@@ -1454,6 +1497,7 @@ def update_ms_processed_tree(
     log_path: str | Path | None = None,
     dry_run: bool = False,
     verbose: bool = True,
+    local_staging_dir: str | Path | None = DEFAULT_LOCAL_STAGING_DIR,
 ) -> dict[str, list[Path]]:
     """Bring the MS results of every finished processed file under data_root up to date.
 
@@ -1469,6 +1513,8 @@ def update_ms_processed_tree(
         log_path: Optional text log (appended).
         dry_run: Only report what would be updated.
         verbose: Print each line.
+        local_staging_dir: Where each file is updated before it is copied back
+            (see update_ms_processed); None updates the files where they are.
 
     Returns:
         Lists of paths keyed "updated" (or "would update" in a dry run),
@@ -1507,7 +1553,9 @@ def update_ms_processed_tree(
                     log(f"would update: {path} ({ms_processed_status(path)[1]})")
                 continue
             try:
-                outcome["updated"].extend(update_ms_processed(candidates, force=force, log=log))
+                outcome["updated"].extend(update_ms_processed(
+                    candidates, force=force, log=log, local_staging_dir=local_staging_dir,
+                ))
             except Exception as error:
                 outcome["failed"].extend(candidates)
                 log(f"FAILED {folder}: {error}")
@@ -1737,7 +1785,8 @@ def process_raw_recording(
     ]
 
     # Finished files whose MS results predate the current estimator, weights or
-    # prior are updated in place (seconds) instead of being rebuilt (hours).
+    # prior get new MS groups (minutes: copied to local_staging_dir, updated, and
+    # copied back; see update_ms_processed) instead of being rebuilt (hours).
     finished: list[Path] = [path for index, path in enumerate(processed_filepaths) if index not in todo]
     outdated: list[Path] = [path for path in finished if not ms_processed_status(path)[0]]
     if outdated:
@@ -1747,7 +1796,7 @@ def process_raw_recording(
             None if timing_log_dir is None else Path(timing_log_dir) / f"{update_label}_msUpdate_{update_stamp}.log",
             echo=verbose,
         ) as update_log:
-            update_ms_processed(outdated, log=update_log)
+            update_ms_processed(outdated, log=update_log, local_staging_dir=local_staging_dir)
             update_log.save_copy(outdated[0].parent / f"msUpdate_{update_stamp}.log")
 
     if not todo:
