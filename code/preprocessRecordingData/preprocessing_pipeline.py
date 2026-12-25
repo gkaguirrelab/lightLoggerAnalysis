@@ -209,6 +209,20 @@ def process_subjects(
 
                 # Check to see if the intermediate hdf5 files have been generated
                 data_activity_dir: pathlib.Path = pathlib.Path(data_dir) / label
+
+                # Copy each recording's Neon info.json straight to FLIC_data, rebuilt or not.
+                try:
+                    info_results = copy_neon_info_json(
+                        raw_dir=raw_dir,
+                        data_dir=data_dir,
+                        subjects_and_activities_to_process=subject_and_activity,
+                        overwrite_existing=overwrite_existing.get("populate_FLIC_data", False),
+                        verbose=False,
+                    )
+                    for message in info_results["missing_source"] + info_results["failed"]:
+                        warnings.warn(f"info.json not copied: {message}", RuntimeWarning, stacklevel=2)
+                except Exception as error:
+                    warnings.warn(f"{label} | copy_neon_info_json failed: {error}", RuntimeWarning, stacklevel=2)
                 intermediate_files_missing: bool = any(
                     not sensors_utility._is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
                     for number in gka_recording_numbers
@@ -508,6 +522,20 @@ def process_activities(
 
                 # Check to see if the intermediate hdf5 files have been generated
                 data_activity_dir: pathlib.Path = pathlib.Path(data_dir) / label
+
+                # Copy each recording's Neon info.json straight to FLIC_data, rebuilt or not.
+                try:
+                    info_results = copy_neon_info_json(
+                        raw_dir=raw_dir,
+                        data_dir=data_dir,
+                        subjects_and_activities_to_process=subject_and_activity,
+                        overwrite_existing=overwrite_existing.get("populate_FLIC_data", False),
+                        verbose=False,
+                    )
+                    for message in info_results["missing_source"] + info_results["failed"]:
+                        warnings.warn(f"info.json not copied: {message}", RuntimeWarning, stacklevel=2)
+                except Exception as error:
+                    warnings.warn(f"{label} | copy_neon_info_json failed: {error}", RuntimeWarning, stacklevel=2)
                 intermediate_files_missing: bool = any(
                     not sensors_utility._is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
                     for number in gka_recording_numbers
@@ -1162,8 +1190,7 @@ def populate_FLIC_data(raw_dir_path: str,
         Subject, activity, recording, eyeData and playableVideos directories
         are created as needed. Raw measurements retain their filenames.
         The two videos are copied as NeonsceneVideo.mp4 and NeoneyeVideo.mp4.
-        The Neon info.json from the Pupil Cloud export (the folder holding
-        the eye data) is copied to the recording folder as info.json.
+        The Neon info.json is copied by copy_neon_info_json, straight to FLIC_data.
         Existing files are skipped individually unless overwrite_existing=True.
     """
 
@@ -1283,12 +1310,6 @@ def populate_FLIC_data(raw_dir_path: str,
                         f"found {eye_video_paths}"
                     )
 
-                # Get the Neon recording's info.json from the Pupil Cloud
-                # export that holds the eye data
-                info_json_path: str = os.path.join(export_directories[0], "info.json")
-                if not os.path.isfile(info_json_path):
-                    raise FileNotFoundError(f"Expected a Neon info.json in {export_directories[0]}")
-
                 # Assert that every eye-data file exists before transferring any
                 # files for this recording, including when outputs already exist.
                 for eye_data_path in eye_data_paths:
@@ -1328,12 +1349,129 @@ def populate_FLIC_data(raw_dir_path: str,
                     # Copy the file
                     shutil.copy2(video_path, destination_path)
 
-                # Copy the Neon info.json to the recording folder itself
-                destination_path = os.path.join(recording_dir, "info.json")
-                if not os.path.exists(destination_path) or overwrite_existing:
-                    shutil.copy2(info_json_path, destination_path)
-
     return
+
+
+def copy_neon_info_json(raw_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
+                        data_dir: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
+                        subjects_and_activities_to_process: dict[int, set[str]] | None=None,
+                        overwrite_existing: bool=False,
+                        verbose: bool=True,
+                       ) -> dict[str, list[str]]:
+    """Copy each recording's Neon info.json from FLIC_raw straight to FLIC_data.
+
+    The source is the info.json in the Pupil Cloud export that holds the eye data
+    (the folder with 3d_eye_states.csv) beneath
+    raw_dir/FLIC_<ID>/<activity>/Neon/<recording>/timeseries_and_video_export.
+    The destination is data_dir/FLIC_<four-digit ID>/<activity>/<recording>/info.json.
+    Each file is written once to its final name with shutil.copyfile (contents
+    only), as data_dir is on the NAS.
+
+    Args:
+        raw_dir: Experiment directory containing raw FLIC subject folders.
+        data_dir: FLIC_data experiment directory.
+        subjects_and_activities_to_process: Numeric subject IDs mapped to
+            activity names. Their Neon recordings in raw_dir are visited and a
+            missing destination folder is created. None visits every recording
+            folder already in data_dir (FLIC_<ID>/<activity>/<number>/), to fill
+            in recordings that lack info.json.
+        overwrite_existing: Replace an existing info.json when True.
+        verbose: Print each copy, each problem and a summary.
+
+    Returns:
+        Recording labels (FLIC_<ID>/<activity>/<number>) under "copied",
+        "present" (kept), "missing_source" and "failed"; the last two map
+        to "label: reason".
+    """
+    raw_root: pathlib.Path = pathlib.Path(raw_dir)
+    data_root: pathlib.Path = pathlib.Path(data_dir)
+    for directory in (raw_root, data_root):
+        if not directory.is_dir():
+            raise NotADirectoryError(f"Expected a directory: {directory}")
+
+    # Raw subject folders may or may not be zero-padded (FLIC_28, FLIC_0028).
+    raw_subject_dirs: dict[int, pathlib.Path] = {
+        _extract_num_from_id(path.name): path
+        for path in raw_root.iterdir()
+        if re.fullmatch(r"FLIC_\d+", path.name) and path.is_dir()
+    }
+
+    # Collect (subject, activity, recording number) targets.
+    targets: list[tuple[int, str, str]] = []
+    if subjects_and_activities_to_process is None:
+        for subject_dir in natsorted(data_root.iterdir(), key=lambda path: path.name):
+            if not (re.fullmatch(r"FLIC_\d+", subject_dir.name) and subject_dir.is_dir()):
+                continue
+            subject_id: int = _extract_num_from_id(subject_dir.name)
+            for activity_dir in natsorted(subject_dir.iterdir(), key=lambda path: path.name):
+                if not activity_dir.is_dir():
+                    continue
+                for recording_dir in natsorted(activity_dir.iterdir(), key=lambda path: path.name):
+                    if recording_dir.name.isdigit() and recording_dir.is_dir():
+                        targets.append((subject_id, activity_dir.name, recording_dir.name))
+    else:
+        for subject_id, activities in subjects_and_activities_to_process.items():
+            subject_dir = raw_subject_dirs.get(subject_id)
+            if subject_dir is None:
+                continue
+            for activity in natsorted(activities):
+                neon_dir: pathlib.Path = subject_dir / activity / "Neon"
+                if not neon_dir.is_dir():
+                    continue
+                for recording_dir in natsorted(neon_dir.iterdir(), key=lambda path: path.name):
+                    if recording_dir.name.isdigit() and recording_dir.is_dir():
+                        targets.append((subject_id, activity, recording_dir.name))
+
+    results: dict[str, list[str]] = {"copied": [], "present": [], "missing_source": [], "failed": []}
+    for subject_id, activity, recording_number in targets:
+        label: str = f"FLIC_{subject_id:04d}/{activity}/{recording_number}"
+        destination: pathlib.Path = data_root / f"FLIC_{subject_id:04d}" / activity / recording_number / "info.json"
+        if destination.exists() and not overwrite_existing:
+            results["present"].append(label)
+            continue
+
+        # Find the one export folder that holds the eye data, and its info.json.
+        subject_dir = raw_subject_dirs.get(subject_id)
+        export_root: pathlib.Path | None = (
+            None if subject_dir is None
+            else subject_dir / activity / "Neon" / recording_number / "timeseries_and_video_export"
+        )
+        if export_root is None or not export_root.is_dir():
+            results["missing_source"].append(f"{label}: no Neon export in {raw_root}")
+            continue
+        export_directories: list[str] = [
+            root for root, _, filenames in os.walk(export_root)
+            if "3d_eye_states.csv" in filenames
+        ]
+        if len(export_directories) != 1:
+            results["missing_source"].append(
+                f"{label}: expected one export with 3d_eye_states.csv beneath {export_root}, found {len(export_directories)}"
+            )
+            continue
+        source: pathlib.Path = pathlib.Path(export_directories[0]) / "info.json"
+        if not source.is_file():
+            results["missing_source"].append(f"{label}: no info.json in {source.parent}")
+            continue
+
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+        except OSError as error:
+            results["failed"].append(f"{label}: {error}")
+            continue
+        results["copied"].append(label)
+        if verbose:
+            print(f"copied info.json to {label}")
+
+    if verbose:
+        for key in ("missing_source", "failed"):
+            for message in results[key]:
+                print(f"{key}: {message}")
+        print(
+            f"info.json: {len(results['copied'])} copied, {len(results['present'])} already present, "
+            f"{len(results['missing_source'])} without a source, {len(results['failed'])} failed"
+        )
+    return results
 
 
 def generate_world_videos(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects", 
