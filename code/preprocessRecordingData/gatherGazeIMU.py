@@ -28,9 +28,10 @@ and quaternion.
 
 Safety:
   * The raw root is only read.
-  * In the data root the script only creates <subject>_gazeIMU.zip, in a
-    subject folder that already exists. It never creates folders and never
-    changes another file. The zip is built in a local temporary folder and
+  * In the data root the script only creates <subject>/<subject>_gazeIMU.zip
+    and, for a subject not yet processed, its folder FLIC_<0000> (named as
+    the pipeline names it; --no-create skips such subjects instead). It
+    never changes another file. The zip is built in a local temporary folder and
     copied once to its final name (the NAS does not allow edits or renames).
   * An existing zip whose sources are unchanged is skipped ("current"). One
     whose sources changed, or that cannot be read, is reported ("stale") and
@@ -269,6 +270,8 @@ def main(argv=None) -> int:
     ap.add_argument("--activities", nargs="*", default=list(ACTIVITIES), help="activities (default: all 7)")
     ap.add_argument("--force", action="store_true", help="replace existing zips, current or not")
     ap.add_argument("--dry-run", action="store_true", help="survey and report; write nothing")
+    ap.add_argument("--no-create", action="store_true",
+                    help="skip subjects with no folder in the data root instead of creating it")
     args = ap.parse_args(argv)
 
     for root in (args.raw, args.data):
@@ -301,14 +304,15 @@ def main(argv=None) -> int:
             all_issues += issues
             for msg in issues:
                 log(f"  ! {msg}")
-            if not os.path.isdir(out_dir):
-                log(f"{subject}: no subject folder in the data root; skipped")
-                summary["skipped"].append(f"{subject} (no data folder)")
-                continue
             n_ok = sum(it["status"] == "ok" for it in items)
             if n_ok == 0:
                 log(f"{subject}: no Neon files found; skipped")
                 summary["skipped"].append(f"{subject} (no files)")
+                continue
+            new_folder = not os.path.isdir(out_dir)
+            if new_folder and args.no_create:
+                log(f"{subject}: no subject folder in the data root; skipped")
+                summary["skipped"].append(f"{subject} (no data folder)")
                 continue
             sig = signature(items)
             state = existing_state(zip_path, sig)
@@ -321,11 +325,15 @@ def main(argv=None) -> int:
                 summary["stale"].append(f"{subject} ({state})")
                 continue
             if args.dry_run:
-                log(f"{subject}: would write {n_ok} files ({state})")
+                log(f"{subject}: would write {n_ok} files ({state})"
+                    + ("; would create the subject folder" if new_folder else ""))
                 continue
             with tempfile.TemporaryDirectory(prefix="gazeIMU_") as tmp:
                 local = os.path.join(tmp, os.path.basename(zip_path))
                 counts = build_zip(local, subject, items, issues, sig, args.raw)
+                if new_folder:
+                    os.mkdir(out_dir)   # the subject folder only; the data root must exist
+                    log(f"{subject}: created subject folder")
                 if os.path.exists(zip_path):
                     os.remove(zip_path)
                 shutil.copyfile(local, zip_path)
