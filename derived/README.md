@@ -67,9 +67,11 @@ The struct `cameraClockAlignment` gives one clock lag and drift per camera
 relative to the Neon IMU, pooled from walking recordings, and the
 preprocessing pipeline applies it to **every** recording and activity
 (`align_sensors.load_clock_alignment` / `apply_clock_alignment`). Head roll
-measures the lag only when the head rolls enough, which here means walking;
-in walks the values are similar across participants, so the walking value is
-used for dark and seated recordings too.
+measures the lag only when the head rolls enough, which here means walking.
+The lag and drift are taken to be a property of the light-logger hardware
+that does not vary systematically by subject or activity (decided
+26 Dec 2026), so the walking value is used for dark and seated recordings
+too.
 
 For camera c (`Neon` scene camera or `GKA` world camera), the lag in ms at
 time t (seconds, `commonTUncorrected`) is
@@ -90,10 +92,13 @@ files), `method` and `dateCreated`. Each intermediate file records the
 values used under `/metadata/timestampAlignment/applied`; the
 per-recording fit is still stored beside it as a diagnostic.
 
-Regenerate it as walking recordings are processed, with `dataRoots`
-pointing at every folder that holds them. The current file pools the 15
-walkOutdoor recordings available on 26 Dec 2026; walkBiopond and walkIndoor
-are to be added.
+The file pools the walkOutdoor recordings of 15 subjects (26 Dec 2026),
+judged sufficient: Neon lag 34.67 ms and drift +0.675 ms/min, GKA lag
+56.54 ms and drift −2.429 ms/min. The routine pools only walkOutdoor by
+default (its `activities` option can add walkBiopond and walkIndoor), but
+rerunning it picks up every walkOutdoor recording processed since, which
+changes the value applied to later recordings; rerun it only to update the
+value deliberately.
 
 ## `antiAliasSigma.mat`
 

@@ -13,11 +13,15 @@ function cameraClockAlignment = defineCameraClockAlignment(options)
 % Why one value for all recordings:
 %   Head roll seen by a camera and measured by the Neon IMU gives the
 %   camera's lag relative to the IMU only when the head rolls enough, which
-%   in this study means walking. In walks the lag and drift are similar
-%   across participants (Neon lag SD about 2 ms), and the clocks are the same
-%   hardware in every recording, so the walking values are used for all
-%   activities, including dark and seated recordings where the roll fit has
-%   no usable blocks.
+%   in this study means walking. The lag and drift are taken to be a
+%   property of the light-logger hardware that does not vary systematically
+%   by subject or activity (decided 26 Dec 2026), so one value is used for
+%   all recordings, including dark and seated ones where the roll fit has
+%   no usable blocks. Across the walkOutdoor recordings of 15 subjects the
+%   Neon lag SD is about 4 ms at the first scene frame (2 ms at the fit
+%   centre). By default only walkOutdoor is pooled: those recordings were
+%   judged sufficient, and the default keeps the value fixed as other
+%   walks are processed.
 %
 % What the values mean:
 %   For camera c, the lag in milliseconds at time t (seconds on the
@@ -44,8 +48,8 @@ function cameraClockAlignment = defineCameraClockAlignment(options)
 %   dataRoots  - Folders holding <subject>/<activity>/<attempt>/ recordings
 %                (default: the Dropbox FLIC_data study folder). Several
 %                roots may be given; a recording found twice is read once.
-%   activities - Activities to pool (default walkBiopond, walkIndoor,
-%                walkOutdoor)
+%   activities - Activities to pool (default walkOutdoor; walkBiopond and
+%                walkIndoor may be added)
 %   combine    - "median" (default) or "mean" across subject medians
 %   outputPath - Where to save (default derived/cameraClockAlignment.mat)
 %   save       - Write the file (default true)
@@ -69,7 +73,7 @@ function cameraClockAlignment = defineCameraClockAlignment(options)
 
 arguments
     options.dataRoots (1,:) string = string.empty
-    options.activities (1,:) string = ["walkBiopond" "walkIndoor" "walkOutdoor"]
+    options.activities (1,:) string = "walkOutdoor"
     options.combine (1,1) string {mustBeMember(options.combine, ["median" "mean"])} = "median"
     options.outputPath (1,1) string = ""
     options.save (1,1) logical = true
