@@ -93,9 +93,7 @@ per-recording fit is still stored beside it as a diagnostic.
 Regenerate it as walking recordings are processed, with `dataRoots`
 pointing at every folder that holds them. The current file pools the 15
 walkOutdoor recordings available on 26 Dec 2026; walkBiopond and walkIndoor
-are to be added. (It replaces the earlier file from section 7 of
-`validatePythonTorsionTimelineAdjustment.ipynb`, whose lag was at each
-fit's centre; that notebook cell no longer matches this format.)
+are to be added.
 
 ## `antiAliasSigma.mat`
 
