@@ -1907,8 +1907,9 @@ def generate_intermediate_hdf5(processing_dir: str,
         └── metadata/
             ├── timestampAlignment/
             │   ├── worldTimeS, sceneTimeS, imuTimeS
+            │   ├── applied/  (derived lag and drift used for commonTCorrected)
             │   ├── worldMinusSceneS
-            │   ├── offsetWorld/, offsetScene/
+            │   ├── offsetWorld/, offsetScene/  (per-recording roll fit, diagnostic)
             │   ├── rotation/  {world/, scene/}
             │   ├── uncertainty/  (includes quality)
             │   └── info/
@@ -1954,14 +1955,18 @@ def generate_intermediate_hdf5(processing_dir: str,
         Both commonT datasets use seconds and follow the stream's row or frame
         order. Their shape is (N,) except for blinks, where (N, 2) stores start
         and end times. commonTUncorrected includes the initial clock mapping
-        and the MS calibration offset. commonTCorrected applies the roll fit
-        to GKA world, MS and IMU times. Scene video, eye video and raw and
+        and the MS calibration offset. commonTCorrected applies the lag and
+        drift pooled from walking recordings (derived/cameraClockAlignment.mat,
+        made by defineCameraClockAlignment.m) to GKA world, MS and IMU times,
+        the same for every recording. Scene video, eye video and raw and
         cleaned eye data retain their initial times on the Neon scene clock.
 
         Under timestampAlignment, worldTimeS, sceneTimeS and imuTimeS link
-        to the corresponding corrected datasets. The root attribute completed
-        records a successful write. Check timestampAlignment/uncertainty/quality
-        for fit reliability. metadata/egocentricMapper stores the contents of
+        to the corresponding corrected datasets, and applied/ records the
+        lag and drift used. offsetWorld, offsetScene, rotation and uncertainty
+        hold this recording's own head-roll fit, kept as a diagnostic only
+        (reliable only when walking). The root attribute completed
+        records a successful write. metadata/egocentricMapper stores the contents of
         egocentric_mapper_metadata.pkl.
 
     Raises:
@@ -2017,6 +2022,11 @@ def _generate_intermediate_hdf5_files(
     log: sensors_utility.TimingLog,
 ) -> None:
     """Loop over the selected recordings for generate_intermediate_hdf5, which documents the arguments."""
+
+    # One clock lag and drift per camera, pooled from walking recordings by
+    # defineCameraClockAlignment.m, corrects every recording. Load it before
+    # any recording so a missing or old-format file stops the run at once.
+    clock_alignment: dict = align_sensors.load_clock_alignment()
 
     # Get the subject IDs for the subjects we want to process
     subject_ids: list[int] = sorted(subjects_and_activities_to_process)
@@ -2386,8 +2396,9 @@ def _generate_intermediate_hdf5_files(
                             raise RuntimeError(f"Decoded {written} of {len(frames)} expected frames from {video_path}")
                         log(f"  {filename}: {written} frames written in {time.perf_counter() - video_start:.0f} s")
 
-                    # Now that we have the videos, let's try to get the corrected timestamps
-                    # via torsion correction using the frames and IMU data in the HDF5 file.
+                    # Fit this recording's clock lags from head roll. The fit is kept as a
+                    # diagnostic only: it is reliable only in walking recordings, so the
+                    # corrected times below use the derived walking lag and drift.
                     roll_start: float = time.perf_counter()
                     roll_alignment: dict = align_sensors.adjust_alignment_from_roll(
                         imu=neon_group["IMU"],
@@ -2400,20 +2411,25 @@ def _generate_intermediate_hdf5_files(
                     )
                     log(f"  roll alignment: {time.perf_counter() - roll_start:.0f} s")
 
-                    # Save the corrected time for our sensors
+                    # Correct the clocks with the derived walking lag and drift, keeping the
+                    # Neon scene clock fixed. MS shares the GKA clock and its calibration
+                    # offset was already applied by align_timestamps, so it gets the same
+                    # world-to-scene correction as the world video.
+                    corrected: dict = align_sensors.apply_clock_alignment(
+                        clock_alignment,
+                        scene_times=aligned_timestamps["neon"]["raw"]["world_timestamps"],
+                        world_times=aligned_timestamps["gka"]["world"],
+                        imu_times=neon_group["IMU"]["commonTUncorrected"][:],
+                        ms_times=ms_times,
+                    )
                     neon_eye_video_group["commonTCorrected"][:] = aligned_timestamps["neon"]["raw"]["eye_video"]
-                    gka_world_video_group["commonTCorrected"][:] = roll_alignment["worldTimeS"]
-                    neon_scene_video_group["commonTCorrected"][:] = roll_alignment["sceneTimeS"]
-                    neon_group["IMU"]["commonTCorrected"][:] = roll_alignment["imuTimeS"]
+                    gka_world_video_group["commonTCorrected"][:] = corrected["worldTimeS"]
+                    neon_scene_video_group["commonTCorrected"][:] = corrected["sceneTimeS"]
+                    neon_group["IMU"]["commonTCorrected"][:] = corrected["imuTimeS"]
 
                     _update_intermediate_torsion(neon_group, timestamp_paths["neon"]["raw"]["imu"], cleaning_settings)
 
-                    # MS shares the GKA clock. Its calibration offset was already applied by
-                    # align_timestamps, so only apply the world-to-scene lag at each MS sample.
-                    gka_ms_group["commonTCorrected"][:] = (
-                        ms_times + roll_alignment["offsetWorld"]["fitFun"](ms_times)
-                        - roll_alignment["offsetScene"]["fitFun"](ms_times)
-                    )
+                    gka_ms_group["commonTCorrected"][:] = corrected["msTimeS"]
 
                     # These HDF5 links expose the same corrected timestamps under timestampAlignment
                     # without storing a second copy of each array.
@@ -2439,6 +2455,21 @@ def _generate_intermediate_hdf5_files(
                     alignment_info: dict = roll_alignment["info"].copy()
                     alignment_info["date"] = alignment_info["date"].isoformat()
                     roll_metadata["info"] = alignment_info
+
+                    # Record the correction that was applied, so the roll fit above
+                    # reads as the diagnostic it is.
+                    roll_metadata["applied"] = {
+                        "source": "derived/cameraClockAlignment.mat",
+                        "neonLagMs": clock_alignment["Neon"]["lagMs"],
+                        "neonDriftMsPerMin": clock_alignment["Neon"]["driftMsPerMin"],
+                        "gkaLagMs": clock_alignment["GKA"]["lagMs"],
+                        "gkaDriftMsPerMin": clock_alignment["GKA"]["driftMsPerMin"],
+                        "originS": corrected["originS"],
+                        "timeOrigin": clock_alignment["timeOrigin"],
+                        "dateCreated": clock_alignment["dateCreated"],
+                        "nRecordings": clock_alignment["nRecordings"],
+                        "nSubjects": clock_alignment["nSubjects"],
+                    }
                     sensors_utility._write_hdf5_metadata(metadata_alignment_group, roll_metadata)
 
                     intermediate_output.attrs["completed"] = True
