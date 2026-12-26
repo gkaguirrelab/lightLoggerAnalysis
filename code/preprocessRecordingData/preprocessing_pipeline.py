@@ -1009,158 +1009,6 @@ def get_pupil_cloud_apikey() -> str:
         return f.readline().strip()
 
 
-def _get_neon_export_dir(export_root: pathlib.Path) -> pathlib.Path:
-    """Find the single folder containing the Neon CSV files and scene video."""
-
-    # The export may be nested inside a recording-specific subdirectory.
-    neon_dirs: list[pathlib.Path] = [
-        path.parent for path in export_root.rglob("world_timestamps.csv") if path.is_file()
-    ]
-    assert len(neon_dirs) == 1, f"Expected one Neon export in {export_root}, found {neon_dirs}"
-    return neon_dirs[0]
-
-
-def align_recording_sensors(
-    raw_dir_path: str="/Volumes/FLIC_raw/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-    processing_dir_path: str="/Volumes/FLIC_processing/NEWscriptedIndoorOutdoorVideos2026/usableSubjects",
-    data_dir_path: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
-    overwrite_existing: bool=False,
-    subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
-    subjects_and_activities_to_process: dict[int, set[str]] | None=None,
-    verbose: bool=True,
-) -> None:
-    """Align timestamps and validate the IMU and world videos for each selected recording.
-
-    Args:
-        raw_dir_path: Root directory containing the numbered GKA recordings.
-        processing_dir_path: Root directory for W.avi and the egocentric mapper results.
-        data_dir_path: Reserved for future output. No files are written.
-        overwrite_existing: Reserved for the alignment step.
-        subjects_and_activities_to_skip: Subject IDs and activities to exclude.
-        subjects_and_activities_to_process: Subject IDs and activities to include.
-        verbose: Show subject, activity and video decoding progress.
-
-    Returns:
-        None. Only the initial clock conversion and input validation run at this stage.
-    """
-    # Get the subjects and activities we want to process
-    subjects_and_activities_to_process = _get_desired_subjects_and_activities(
-        subjects_and_activities_to_process, subjects_and_activities_to_skip
-    )
-
-    # Get the subject paths for the subjects we want to process
-    subject_path: str
-    subject_paths: list[str] = natsorted([
-        subject_path
-        for subject_name in os.listdir(raw_dir_path)
-        if re.fullmatch(r"FLIC_\d+", subject_name)
-        and os.path.isdir(subject_path := os.path.join(raw_dir_path, subject_name))
-        and _extract_num_from_id(subject_name) in subjects_and_activities_to_process
-    ])
-
-    # Show subject progress when verbose is enabled
-    subject_iterator: Iterable[str] = (
-        tqdm(subject_paths, desc="Processing Subjects", leave=True) if verbose else subject_paths
-    )
-
-    for subject_path in subject_iterator:
-        subject_name: str = os.path.basename(subject_path)
-        subject_number: int = _extract_num_from_id(subject_name)
-
-        # Get the desired activity paths for this subject
-        activity_paths: list[str] = [
-            os.path.join(subject_path, activity)
-            for activity in natsorted(subjects_and_activities_to_process[subject_number])
-            if os.path.isdir(os.path.join(subject_path, activity))
-        ]
-
-        # Show activity progress within the current subject
-        activities_iterator: Iterable[str] = (
-            tqdm(activity_paths, desc="Processing Activities", leave=False) if verbose else activity_paths
-        )
-
-        for activity_path in activities_iterator:
-            activity_name: str = os.path.basename(activity_path)
-
-            # Get the numbered recording attempts for this activity.
-            gka_dir: str = os.path.join(activity_path, "GKA")
-            assert os.path.isdir(gka_dir), f"Expected a directory: {gka_dir}"
-
-            recording_numbers: list[str] = natsorted([
-                name for name in os.listdir(gka_dir)
-                if name.isdigit() and os.path.isdir(os.path.join(gka_dir, name))
-            ])
-            assert recording_numbers, f"No numerical recording directories found in: {gka_dir}"
-
-            for recording_number in recording_numbers:
-                # Let's first get the paths to all of the required directories.
-                raw_recording_dir: pathlib.Path = pathlib.Path(gka_dir) / recording_number
-                processed_activity_dir: pathlib.Path = pathlib.Path(processing_dir_path) / subject_name / activity_name
-                mapper_dir: pathlib.Path = processed_activity_dir / "Neon" / recording_number / "egocentric_mapper_results"
-                neon_export_dir: pathlib.Path = pathlib.Path(activity_path) / "Neon" / recording_number / "timeseries_and_video_export"
-                neon_dir: pathlib.Path = _get_neon_export_dir(neon_export_dir)
-
-                # First, let's make sure all of these directories exist.
-                for directory in (raw_recording_dir, processed_activity_dir, mapper_dir, neon_dir):
-                    assert directory.is_dir(), f"Expected a directory at {directory}"
-
-                # Now, get the paths to the IMU table and both world videos.
-                imu_path: pathlib.Path = neon_dir / "imu.csv"
-                gka_world_video_path: pathlib.Path = processed_activity_dir / "GKA" / recording_number / "W.avi"
-                neon_videos: list[pathlib.Path] = [
-                    path for path in neon_dir.iterdir() if path.is_file() and path.suffix.lower() == ".mp4"
-                ]
-                assert len(neon_videos) == 1, f"Expected one scene video in {neon_dir}, found {neon_videos}"
-                neon_world_video_path: pathlib.Path = neon_videos[0]
-
-                # Check all three files before loading the timestamps.
-                for file_path in (imu_path, gka_world_video_path, neon_world_video_path):
-                    assert file_path.is_file(), f"Expected a file at {file_path}"
-
-                # Give align_timestamps the exact CSV file for each Neon stream.
-                neon_raw: dict[str, pathlib.Path] = {
-                    "imu": imu_path,
-                    "world_timestamps": neon_dir / "world_timestamps.csv",
-                    "3d_eye_states": neon_dir / "3d_eye_states.csv",
-                    "gaze": neon_dir / "gaze.csv",
-                    "blinks": neon_dir / "blinks.csv",
-                }
-                mapper_files: dict[str, pathlib.Path] = {
-                    "alternative_camera_timestamps": mapper_dir / "alternative_camera_timestamps.csv",
-                    "alternative_camera_gaze": mapper_dir / "alternative_camera_gaze.csv",
-                }
-
-                # First, put the IMU and both cameras on the same time base.
-                # W.avi and the GKA timestamps both include missing-frame entries.
-                aligned_timestamps: dict = align_sensors.align_timestamps(
-                    gka={"world": raw_recording_dir, "ms": raw_recording_dir},
-                    neon={"raw": neon_raw, "egocentric_video_mapper_results": mapper_files},
-                )
-
-                # Let's now extract the timestamps of all of the sensors
-                # we will need to do torsion correction in GKA time
-                imu_gka_timestamps: np.ndarray = aligned_timestamps["neon"]["raw"]["imu"]
-                neon_world_timestamps: np.ndarray = aligned_timestamps["neon"]["raw"]["world_timestamps"]
-                gka_world_timestamps: np.ndarray = aligned_timestamps["gka"]["world"]
-
-                # Next, let's load in the actual IMU table of data
-                # and ensure we add the column to support
-                # the common time base
-                imu_table: pd.DataFrame = pd.read_csv(imu_path)
-                imu_table["gkaTime"] = imu_gka_timestamps
-
-                # Pass the video paths and their aligned timestamps together.
-                # The alignment routine loads the frames in buffers as needed.
-                align_sensors.adjust_alignment_from_roll(
-                    imu=imu_table,
-                    neon_world_timestamps=neon_world_timestamps,
-                    neon_world_frames=neon_world_video_path,
-                    gka_world_timestamps=gka_world_timestamps,
-                    gka_world_frames=gka_world_video_path,
-                    verbose=verbose,
-                )
-
-
 def populate_FLIC_data(raw_dir_path: str,
                        data_dir_path: str="/Volumes/FLIC_data/lightLogger/scriptedIndoorOutdoor_2026_photophobia",
                        subjects_and_activities_to_skip: dict[int, set[str]] | None=None,
@@ -1907,8 +1755,9 @@ def generate_intermediate_hdf5(processing_dir: str,
         └── metadata/
             ├── timestampAlignment/
             │   ├── worldTimeS, sceneTimeS, imuTimeS
+            │   ├── applied/  (derived lag and drift used for commonTCorrected)
             │   ├── worldMinusSceneS
-            │   ├── offsetWorld/, offsetScene/
+            │   ├── offsetWorld/, offsetScene/  (per-recording roll fit, diagnostic)
             │   ├── rotation/  {world/, scene/}
             │   ├── uncertainty/  (includes quality)
             │   └── info/
@@ -1954,14 +1803,18 @@ def generate_intermediate_hdf5(processing_dir: str,
         Both commonT datasets use seconds and follow the stream's row or frame
         order. Their shape is (N,) except for blinks, where (N, 2) stores start
         and end times. commonTUncorrected includes the initial clock mapping
-        and the MS calibration offset. commonTCorrected applies the roll fit
-        to GKA world, MS and IMU times. Scene video, eye video and raw and
+        and the MS calibration offset. commonTCorrected applies the lag and
+        drift pooled from walking recordings (derived/cameraClockAlignment.mat,
+        made by defineCameraClockAlignment.m) to GKA world, MS and IMU times,
+        the same for every recording. Scene video, eye video and raw and
         cleaned eye data retain their initial times on the Neon scene clock.
 
         Under timestampAlignment, worldTimeS, sceneTimeS and imuTimeS link
-        to the corresponding corrected datasets. The root attribute completed
-        records a successful write. Check timestampAlignment/uncertainty/quality
-        for fit reliability. metadata/egocentricMapper stores the contents of
+        to the corresponding corrected datasets, and applied/ records the
+        lag and drift used. offsetWorld, offsetScene, rotation and uncertainty
+        hold this recording's own head-roll fit, kept as a diagnostic only
+        (reliable only when walking). The root attribute completed
+        records a successful write. metadata/egocentricMapper stores the contents of
         egocentric_mapper_metadata.pkl.
 
     Raises:
@@ -2017,6 +1870,11 @@ def _generate_intermediate_hdf5_files(
     log: sensors_utility.TimingLog,
 ) -> None:
     """Loop over the selected recordings for generate_intermediate_hdf5, which documents the arguments."""
+
+    # One clock lag and drift per camera, pooled from walking recordings by
+    # defineCameraClockAlignment.m, corrects every recording. Load it before
+    # any recording so a missing or old-format file stops the run at once.
+    clock_alignment: dict = align_sensors.load_clock_alignment()
 
     # Get the subject IDs for the subjects we want to process
     subject_ids: list[int] = sorted(subjects_and_activities_to_process)
@@ -2386,8 +2244,9 @@ def _generate_intermediate_hdf5_files(
                             raise RuntimeError(f"Decoded {written} of {len(frames)} expected frames from {video_path}")
                         log(f"  {filename}: {written} frames written in {time.perf_counter() - video_start:.0f} s")
 
-                    # Now that we have the videos, let's try to get the corrected timestamps
-                    # via torsion correction using the frames and IMU data in the HDF5 file.
+                    # Fit this recording's clock lags from head roll. The fit is kept as a
+                    # diagnostic only: it is reliable only in walking recordings, so the
+                    # corrected times below use the derived walking lag and drift.
                     roll_start: float = time.perf_counter()
                     roll_alignment: dict = align_sensors.adjust_alignment_from_roll(
                         imu=neon_group["IMU"],
@@ -2400,20 +2259,25 @@ def _generate_intermediate_hdf5_files(
                     )
                     log(f"  roll alignment: {time.perf_counter() - roll_start:.0f} s")
 
-                    # Save the corrected time for our sensors
+                    # Correct the clocks with the derived walking lag and drift, keeping the
+                    # Neon scene clock fixed. MS shares the GKA clock and its calibration
+                    # offset was already applied by align_timestamps, so it gets the same
+                    # world-to-scene correction as the world video.
+                    corrected: dict = align_sensors.apply_clock_alignment(
+                        clock_alignment,
+                        scene_times=aligned_timestamps["neon"]["raw"]["world_timestamps"],
+                        world_times=aligned_timestamps["gka"]["world"],
+                        imu_times=neon_group["IMU"]["commonTUncorrected"][:],
+                        ms_times=ms_times,
+                    )
                     neon_eye_video_group["commonTCorrected"][:] = aligned_timestamps["neon"]["raw"]["eye_video"]
-                    gka_world_video_group["commonTCorrected"][:] = roll_alignment["worldTimeS"]
-                    neon_scene_video_group["commonTCorrected"][:] = roll_alignment["sceneTimeS"]
-                    neon_group["IMU"]["commonTCorrected"][:] = roll_alignment["imuTimeS"]
+                    gka_world_video_group["commonTCorrected"][:] = corrected["worldTimeS"]
+                    neon_scene_video_group["commonTCorrected"][:] = corrected["sceneTimeS"]
+                    neon_group["IMU"]["commonTCorrected"][:] = corrected["imuTimeS"]
 
                     _update_intermediate_torsion(neon_group, timestamp_paths["neon"]["raw"]["imu"], cleaning_settings)
 
-                    # MS shares the GKA clock. Its calibration offset was already applied by
-                    # align_timestamps, so only apply the world-to-scene lag at each MS sample.
-                    gka_ms_group["commonTCorrected"][:] = (
-                        ms_times + roll_alignment["offsetWorld"]["fitFun"](ms_times)
-                        - roll_alignment["offsetScene"]["fitFun"](ms_times)
-                    )
+                    gka_ms_group["commonTCorrected"][:] = corrected["msTimeS"]
 
                     # These HDF5 links expose the same corrected timestamps under timestampAlignment
                     # without storing a second copy of each array.
@@ -2439,6 +2303,21 @@ def _generate_intermediate_hdf5_files(
                     alignment_info: dict = roll_alignment["info"].copy()
                     alignment_info["date"] = alignment_info["date"].isoformat()
                     roll_metadata["info"] = alignment_info
+
+                    # Record the correction that was applied, so the roll fit above
+                    # reads as the diagnostic it is.
+                    roll_metadata["applied"] = {
+                        "source": "derived/cameraClockAlignment.mat",
+                        "neonLagMs": clock_alignment["Neon"]["lagMs"],
+                        "neonDriftMsPerMin": clock_alignment["Neon"]["driftMsPerMin"],
+                        "gkaLagMs": clock_alignment["GKA"]["lagMs"],
+                        "gkaDriftMsPerMin": clock_alignment["GKA"]["driftMsPerMin"],
+                        "originS": corrected["originS"],
+                        "timeOrigin": clock_alignment["timeOrigin"],
+                        "dateCreated": clock_alignment["dateCreated"],
+                        "nRecordings": clock_alignment["nRecordings"],
+                        "nSubjects": clock_alignment["nSubjects"],
+                    }
                     sensors_utility._write_hdf5_metadata(metadata_alignment_group, roll_metadata)
 
                     intermediate_output.attrs["completed"] = True

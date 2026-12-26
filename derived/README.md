@@ -61,26 +61,44 @@ cd/m². The file also contains a top-level `README` describing this contract.
 
 ## `cameraClockAlignment.mat`
 
-Section 8 of
-[`validatePythonTorsionTimelineAdjustment.ipynb`](../code/alignSensors/validatePythonTorsionTimelineAdjustment.ipynb)
-generates the MATLAB struct `cameraClockAlignment`. Its `GKA` and `Neon` fields
-describe each camera clock relative to the IMU. `lagMs` is the offset in
-milliseconds added to camera timestamps at the fit center. `driftMsPerMin`
-is the change in that offset in milliseconds per minute.
+The output of
+[`defineCameraClockAlignment.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineCameraClockAlignment.m).
+The struct `cameraClockAlignment` gives one clock lag and drift per camera
+relative to the Neon IMU, pooled from walking recordings, and the
+preprocessing pipeline applies it to **every** recording and activity
+(`align_sensors.load_clock_alignment` / `apply_clock_alignment`). Head roll
+measures the lag only when the head rolls enough, which here means walking.
+The lag and drift are taken to be a property of the light-logger hardware
+that does not vary systematically by subject or activity (decided
+26 Dec 2026), so the walking value is used for dark and seated recordings
+too.
 
-The notebook takes the median of each metric across walking attempts for
-each subject, then averages those medians with equal weight per subject.
-All three subjects completed all three activities. The table shows how many
-of the 11 walking attempts each subject contributed to the estimates.
+For camera c (`Neon` scene camera or `GKA` world camera), the lag in ms at
+time t (seconds, `commonTUncorrected`) is
+`lagMs + driftMsPerMin * (t - t0) / 60`, with t0 the recording's first Neon
+scene frame. The pipeline keeps the Neon scene clock fixed (gaze uses it):
+IMU `commonTCorrected` = t − lag_Neon(t); GKA world and MS
+`commonTCorrected` = t + lag_GKA(t) − lag_Neon(t).
 
-| Subject | walkBiopond | walkIndoor | walkOutdoor | Total attempts |
-| --- | ---: | ---: | ---: | ---: |
-| FLIC_0020 | 2 | 2 | 1 | 5 |
-| FLIC_0052 | 1 | 1 | 1 | 3 |
-| FLIC_1059 | 1 | 1 | 1 | 3 |
+The routine reads the head-roll fit that the pipeline stores in each
+walking recording (`/metadata/timestampAlignment/offsetScene`,
+`offsetWorld`), takes its lag at t0 (and its drift when the fit used at
+least two 60 s blocks), takes the median per subject across walking
+activities and attempts, then the median across subjects. Fields:
+`Neon` and `GKA` (`lagMs`, `driftMsPerMin`, and the across-subject SDs
+`lagSDms`, `driftSDmsPerMin`), `timeOrigin`, `activities`, `combine`,
+`nRecordings`, `nSubjects`, `recordings` (the per-recording values and
+files), `method` and `dateCreated`. Each intermediate file records the
+values used under `/metadata/timestampAlignment/applied`; the
+per-recording fit is still stored beside it as a diagnostic.
 
-Rerun section 8 from the saved attempt CSV to regenerate the file without
-processing the videos.
+The file pools the walkOutdoor recordings of 15 subjects (26 Dec 2026),
+judged sufficient: Neon lag 34.67 ms and drift +0.675 ms/min, GKA lag
+56.54 ms and drift −2.429 ms/min. The routine pools only walkOutdoor by
+default (its `activities` option can add walkBiopond and walkIndoor), but
+rerunning it picks up every walkOutdoor recording processed since, which
+changes the value applied to later recordings; rerun it only to update the
+value deliberately.
 
 ## `antiAliasSigma.mat`
 
