@@ -15,6 +15,7 @@ defineAprilTagSize
 % defineAprilTagParallax -- reads outdoor intermediate files (scene and world video); slow, rerun as recordings arrive
 % defineSceneToWorldCameraGeometry -- reads walkOutdoor files (egocentric mapper output) and aprilTagParallax.mat
 % defineVergenceBiasPrior -- reads intermediate files (scene video, eye data); slow, rerun as recordings arrive
+% defineCameraClockAlignment -- pools the roll fits stored in the walkOutdoor processed files
 defineAGCToIntegratedRadianceViaMacbeth
 defineSensorToConeMapping
 defineSensorToPhotoreceptorMatrix
