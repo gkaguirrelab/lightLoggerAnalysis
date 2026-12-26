@@ -21,6 +21,8 @@ defineSensorToPhotoreceptorMatrix
 defineMinispectSensitivity       % derived/ASM7341_spectralSensitivity_numeric.mat
 defineMinispectRadianceWeights   % needs the sensitivity file
 defineMinispectSpectralPrior     % needs Psychtoolbox-3.0.19.16 on the path
+defineEyeModelParameters         % eye-movement model settings (set in visualDietAnalysis)
+defineNeonLensPower              % spectacle lenses per participant (data/neonLenses)
 
 % We can define the AGC -> integrated radiance conversion using either:
 %{

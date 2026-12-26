@@ -107,6 +107,45 @@ load it; passing a σ of 0 disables the filter. The value used is recorded in
 each processed file under `metadata/GKA/worldProcessed/antiAliasSigmaDeg`.
 Regenerate it if the output grid changes.
 
+## `eyeModelParameters.mat`
+
+The output of
+[`defineEyeModelParameters.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineEyeModelParameters.m).
+The struct `eyeModelParameters` holds the tunable settings of the eye-movement
+model (`fitEyeMovementModel.m`, `eyeMovementModel.py`) and of the obscured mask
+it receives (`processEyeData.m`):
+
+- `shared`: settings common to every activity (saccade detection, smallest
+  saccade as a multiple of the gaze noise, interval merging, smoother
+  cutoffs, blink filling, spike removal, VOR lag range);
+- `activity.<name>`: the full set for each scripted activity (walkOutdoor,
+  walkIndoor, walkBiopond, read, chat, sitBiopond, dark), with its `class`
+  (walking, reading, seated or dark); reading has shorter Neon gaps and
+  saccades, and only walking labels pursuit;
+- `mask`: `blinkPadS`, `apertureMm`, `minClosedS` (Neon and closed-lid blinks);
+- `lensDistanceM`: spectacle lens to the eye's centre of rotation;
+- `fieldNotes`, `source`, `dateCreated`.
+
+The values were set in visualDietAnalysis from all 234 recordings in the
+gaze/IMU archives and walkOutdoor image-stability tests; the generator's
+header summarises how. `eyeModelParameters.m` and
+`eyeMovementModel.eye_model_parameters` load it.
+
+## `neonLensPower.mat`
+
+The output of
+[`defineNeonLensPower.m`](../code/defineWorldCameraCalibration/definePipelineParameters/defineNeonLensPower.m),
+from [`data/neonLenses/lensesWornInRecording.csv`](../data/neonLenses/README.md).
+The struct `neonLensPower` lists, per participant (33), the lenses worn in
+the recordings (`lensInRecording`: spectacle, contact or none) and the power
+of the Neon frame's prescription lenses (`leftD`, `rightD`, dioptres; NaN
+unless spectacle; 12 wearers, −0.5 to −5.5 D), with `basis` (recorded on
+the participant sheet, or confirmed by the experimenter). The eye processing
+scales each eye's gaze angle from straight ahead by 1 − d·P (d =
+`lensDistanceM` in `eyeModelParameters.mat`), since a minus lens makes the
+eye turn less than the world angle it views. `neonLensPower.m` and
+`eyeDataProcessing.neon_lens_power` load it.
+
 ## `aprilTagParallax.mat`
 
 The output of
