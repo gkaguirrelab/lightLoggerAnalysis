@@ -856,6 +856,101 @@ def adjust_alignment_from_roll(
     }
 
 
+CLOCK_ALIGNMENT_PATH: Path = Path(__file__).resolve().parents[3] / "derived" / "cameraClockAlignment.mat"
+
+
+def load_clock_alignment(path: str | Path = CLOCK_ALIGNMENT_PATH) -> dict:
+    """Read the pooled walking-recording clock lag and drift made by defineCameraClockAlignment.m.
+
+    Args:
+        path: The derived .mat file.
+
+    Returns:
+        Dictionary with "Neon" and "GKA", each holding lagMs and driftMsPerMin
+        (lag relative to the IMU at the first Neon scene frame), plus
+        timeOrigin, dateCreated, nRecordings, nSubjects and the file path.
+
+    Raises:
+        FileNotFoundError: The file does not exist.
+        ValueError: The file lacks the expected fields or values are not finite.
+    """
+
+    import scipy.io
+
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing clock alignment file: {path}")
+
+    stored = scipy.io.loadmat(path, squeeze_me=True, struct_as_record=False)
+    if "cameraClockAlignment" not in stored:
+        raise ValueError(f"No cameraClockAlignment variable in {path}")
+    source = stored["cameraClockAlignment"]
+    if getattr(source, "timeOrigin", None) != "first Neon scene frame":
+        raise ValueError(f"{path} was not made by defineCameraClockAlignment.m (no timeOrigin field)")
+
+    alignment: dict = {"path": str(path)}
+    for camera in ("Neon", "GKA"):
+        fields = getattr(source, camera)
+        values = {name: float(getattr(fields, name)) for name in ("lagMs", "driftMsPerMin")}
+        if not all(np.isfinite(value) for value in values.values()):
+            raise ValueError(f"Non-finite {camera} lag or drift in {path}: {values}")
+        alignment[camera] = values
+    alignment["timeOrigin"] = str(source.timeOrigin)
+    alignment["dateCreated"] = str(source.dateCreated)
+    alignment["nRecordings"] = int(source.nRecordings)
+    alignment["nSubjects"] = int(source.nSubjects)
+    return alignment
+
+
+def clock_alignment_lag_s(alignment: dict, camera: Literal["Neon", "GKA"], times_s: np.ndarray, origin_s: float) -> np.ndarray:
+    """Lag in seconds that puts a camera's timestamps on the IMU clock.
+
+    lag(t) = lagMs + driftMsPerMin * (t - origin) / 60, converted to seconds,
+    with t on the commonTUncorrected clock and origin the recording's first
+    Neon scene frame. Matches defineCameraClockAlignment.m.
+    """
+
+    values: dict = alignment[camera]
+    elapsed_s: np.ndarray = np.asarray(times_s, dtype=float) - origin_s
+    return (values["lagMs"] + values["driftMsPerMin"] * elapsed_s / 60) / 1000
+
+
+def apply_clock_alignment(
+    alignment: dict,
+    scene_times: np.ndarray,
+    world_times: np.ndarray,
+    imu_times: np.ndarray,
+    ms_times: np.ndarray | None = None,
+) -> dict:
+    """Correct the world, IMU and MS clocks with the derived lag and drift.
+
+    The Neon scene clock stays fixed, as in adjust_alignment_from_roll with
+    reference="scene": IMU = t - lag_Neon(t); GKA world and MS =
+    t + lag_GKA(t) - lag_Neon(t). The origin is scene_times[0].
+
+    Returns:
+        Dictionary with sceneTimeS, worldTimeS, imuTimeS, msTimeS (None
+        without MS) and originS.
+    """
+
+    origin_s: float = float(scene_times[0])
+
+    def on_scene_clock(times: np.ndarray, camera_lag: bool) -> np.ndarray:
+        times = np.asarray(times, dtype=float)
+        corrected = times - clock_alignment_lag_s(alignment, "Neon", times, origin_s)
+        if camera_lag:
+            corrected = corrected + clock_alignment_lag_s(alignment, "GKA", times, origin_s)
+        return corrected
+
+    return {
+        "sceneTimeS": np.asarray(scene_times, dtype=float).copy(),
+        "worldTimeS": on_scene_clock(world_times, True),
+        "imuTimeS": on_scene_clock(imu_times, False),
+        "msTimeS": None if ms_times is None else on_scene_clock(ms_times, True),
+        "originS": origin_s,
+    }
+
+
 def _video_brightness_limits(frames: np.ndarray | h5py.Dataset, frame_indices: np.ndarray) -> np.ndarray:
     """Estimate the 1st and 99th percentiles using 25 frames spread across the video."""
     samples: list[np.ndarray] = []
