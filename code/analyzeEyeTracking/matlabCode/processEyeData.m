@@ -25,11 +25,22 @@ function E = processEyeData(neonDir, activity, options)
 %      mean power of the two lenses. A minus lens makes the eye turn less
 %      than the world angle: at -3 D an eye rotation of 20 deg points about
 %      21.5 deg into the world. Contact lenses: no correction.
-%   3. Mask. A sample is obscured during a Neon blink (blinks.csv) or a
-%      closed-lid blink (mean eyelid aperture below apertureMm for at least
-%      minClosedS), each padded by blinkPadS on both sides, where Neon
-%      reports the glasses not worn, or where gaze is missing. The model
-%      receives this mask. Each sample's reasons are kept (reason, a
+%   3. Blinks, then mask (handoff step 3, 27 Dec 2026). Blink events are
+%      Neon's blinks (blinks.csv) plus closed-lid blinks Neon missed: a
+%      stretch where the mean eyelid aperture is below apertureMm for at
+%      least minClosedS that does not overlap a Neon blink padded by
+%      blinkPadS. A closed-lid blink gets physiological edges in Neon's
+%      convention (loadBlinkEvents in visualDietAnalysis): start 25 ms
+%      before the aperture falls below 75% of its open-lid level (median
+%      over 1.0-0.1 s before the closure, outside blinks), end 45 ms after
+%      it rises back above it; without a crossing within 0.4 s, the closure
+%      widened by 75 ms (start) and 100 ms (end); overlapping ones merged.
+%      A sample is obscured from blinkPadS before each event's start to
+%      blinkPadS after its end, where Neon reports the glasses not worn,
+%      or where gaze is missing. The model receives this mask.
+%      maskRule="fixture" reproduces the parity fixture instead (closures
+%      of at least minClosedS from first to last sample, the raw closure
+%      padded rather than its edges). Each sample's reasons are kept (reason, a
 %      bitmask; reasonNames), along with two reasons that do not enter the
 %      model's mask: spikes the model replaced, and blinks inferred from
 %      pupil or lid-speed transients (used for pupil and aperture
@@ -46,9 +57,8 @@ function E = processEyeData(neonDir, activity, options)
 %      Label per sample: 0 unmodelled, 1 fixation/VOR, 2 pursuit, 3
 %      saccade, 4 modelled through an obscured stretch. The modelled gaze
 %      is NaN where the label is 0.
-%   5. Blink table: Neon's blinks and closed-lid blinks Neon did not
-%      report (bounds on Neon's convention; as loadBlinkEvents in
-%      visualDietAnalysis), with their source.
+%   5. Blink table: the blink events of step 3 (start, end, source "neon"
+%      or "lid"); downstream uses these blink times.
 %   6. Pupil and eyelid aperture: cleaned as before (validity bounds,
 %      native and inferred blinks padded 0 ms before and 50 ms after,
 %      frame-to-frame spikes, pchip filling, 3-sample median).
@@ -64,10 +74,12 @@ function E = processEyeData(neonDir, activity, options)
 %     lensDistanceM  lens to centre of rotation, m
 %     blinkPadS      padding of blinks in the model's mask, s
 %     apertureMm     closed-lid threshold, mm
-%     minClosedS     shortest closed-lid blink, t(last) - t(first), s
+%     minClosedS     shortest closed-lid blink, s
 %                    These four default to derived/eyeModelParameters.mat
 %                    (0.025, 0.05, 2, 0.04 as of 27 Dec 2026), as do the
 %                    model's settings (eyeModelParameters).
+%     maskRule       "events" (default: blink events padded, as above) or
+%                    "fixture" (the parity fixture's mask)
 %     modelOptions   struct of fitEyeMovementModel options that override
 %                    eyeModelParameters (default none)
 %     imuTimeCorrection  per-sample IMU clock correction from
@@ -113,6 +125,7 @@ arguments
     options.blinkPadS (1,1) double = NaN
     options.apertureMm (1,1) double = NaN
     options.minClosedS (1,1) double = NaN
+    options.maskRule (1,1) string {mustBeMember(options.maskRule, ["events" "fixture"])} = "events"
     options.modelOptions (1,1) struct = struct()
     options.imuTimeCorrection = []
     options.timeOriginNs = []
@@ -186,7 +199,11 @@ Lc = scaleEccentricity(L, kEye(1));
 Rc = scaleEccentricity(R, kEye(2));
 Cc = scaleEccentricity(C, kC);
 
-%% 3. Mask
+%% 3. Blinks, then mask
+% Blink events: Neon's, plus closed-lid blinks Neon missed, with
+% physiological edges (closedLidBlinks). A closure counts when the time it
+% spans, t(last) - t(first) + one sample, is at least minClosedS (as
+% loadBlinkEvents); the parity fixture used t(last) - t(first).
 bS = double(blinks.("start timestamp [ns]") - t0) / 1e9;
 bE = double(blinks.("end timestamp [ns]") - t0) / 1e9;
 inNeonBlink = false(n, 1); inNeonBlinkRaw = false(n, 1);
@@ -196,11 +213,27 @@ for k = 1:numel(bS)
 end
 closed = apMean < options.apertureMm;
 [ca, cb] = runEdges(closed);
-keepC = tS(cb) - tS(ca) >= options.minClosedS;
+if options.maskRule == "fixture"
+    keepC = tS(cb) - tS(ca) >= options.minClosedS;
+else
+    keepC = tS(cb) - tS(ca) + median(diff(tS)) >= options.minClosedS;
+end
 ca = ca(keepC); cb = cb(keepC);
+blinkTable = closedLidBlinks(tS, apMean, closed, ca, cb, inNeonBlink, bS, bE);
+
+% Mask for the model: every blink event padded by blinkPadS on both sides
+% (the fixture instead padded the raw closed-lid stretch), not worn, missing.
 inLid = false(n, 1);
-for k = 1:numel(ca)
-    inLid(tS >= tS(ca(k)) - options.blinkPadS & tS <= tS(cb(k)) + options.blinkPadS) = true;
+if options.maskRule == "fixture"
+    for k = 1:numel(ca)
+        inLid(tS >= tS(ca(k)) - options.blinkPadS & tS <= tS(cb(k)) + options.blinkPadS) = true;
+    end
+else
+    isLid = find(blinkTable.source == "lid");
+    for k = isLid(:)'
+        inLid(tS >= blinkTable.startS(k) - options.blinkPadS & ...
+            tS <= blinkTable.endS(k) + options.blinkPadS) = true;
+    end
 end
 notWorn = worn == 0;
 missing = any(~isfinite(Cc), 2);
@@ -220,8 +253,7 @@ M = fitEyeMovementModel(D, mo{:});
 modelGaze = M.gaze;
 modelGaze(M.label == 0, :) = NaN;
 
-%% 5. Blink table (Neon's, plus closed-lid blinks Neon did not report)
-blinkTable = closedLidBlinks(tS, apMean, closed, ca, cb, inNeonBlink, bS, bE);
+%% 5. Blink table (step 3's events, in Neon ns as well)
 blinkTable.startNs = t0 + int64(round(blinkTable.startS * 1e9));
 blinkTable.endNs = t0 + int64(round(blinkTable.endS * 1e9));
 isNeon = blinkTable.source == "neon";
@@ -274,7 +306,7 @@ E.obscuredPhysio = Q.obscured;
 E.imuTimeCorrected = imuCorrected;
 E.settings = struct(lensDistanceM=options.lensDistanceM, blinkPadS=options.blinkPadS, ...
     apertureMm=options.apertureMm, minClosedS=options.minClosedS, ...
-    model=M.options, cleaning=P);
+    maskRule=options.maskRule, model=M.options, cleaning=P);
 
 if options.plot
     plotEyeData(E, Q);

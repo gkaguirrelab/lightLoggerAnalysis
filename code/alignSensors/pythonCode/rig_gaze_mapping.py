@@ -486,7 +486,24 @@ def map_recording(gaze: pd.DataFrame, eye_states: pd.DataFrame, mapper_gaze: pd.
     """
     geometry = geometry or load_geometry()
     pixels = pixels or WorldPixels()
+    c = _calibrate(gaze, eye_states, mapper_gaze, geometry, pixels, tag_frames,
+                   fallback_vergence_bias_deg, tag_size_m)
+    d, F, rig, q_fix, q_prior = c["d"], c["F"], c["rig"], c["q_fix"], c["q_prior"]
+    q = depth_per_sample(d, F, q_fix, q_prior)
+    table, metadata = _mapped_output(c, q, pixels, geometry, fallback_vergence_bias_deg)
+    return table, metadata
+
+
+def _calibrate(gaze, eye_states, mapper_gaze, geometry, pixels, tag_frames,
+               fallback_vergence_bias_deg, tag_size_m, s_override=None) -> dict:
+    """Per-recording calibration of map_recording: fixations, vergence bias,
+    seating offset and fused depth per fixation. s_override replaces the
+    Neon gaze rays used for the fixations (e.g. lens-corrected gaze); the
+    scene pixel model for the tag hold always uses gaze.csv as recorded."""
     d = recording_arrays(gaze, eye_states, mapper_gaze, pixels)
+    if s_override is not None:
+        d["s"] = np.asarray(s_override, float)
+        d["obs"] = d["obs"] | ~np.all(np.isfinite(d["s"]), 1)
     F = fixation_table(d)
     if len(F) < 10:
         raise ValueError(f"Only {len(F)} usable fixations; cannot calibrate the rig mapping")
@@ -509,8 +526,91 @@ def map_recording(gaze: pd.DataFrame, eye_states: pd.DataFrame, mapper_gaze: pd.
     rig, cal = calibrate_recording(Rig.from_geometry(geometry), F, q_verg, q_prior,
                                    geometry.seating_offset_flag_deg)
     q_fix = fuse_depth(q_verg, q_prior, cal["vergence_weight"], cal["q_map"], cal["q_map_sd"])
-    q = depth_per_sample(d, F, q_fix, q_prior)
+    return dict(d=d, F=F, ipd=ipd, tag=tag, source=source, vinfo=vinfo, q_prior=q_prior,
+                rig=rig, cal=cal, q_fix=q_fix)
 
+
+def depth_per_model_interval(t: np.ndarray, label: np.ndarray, F: list[dict], qF: np.ndarray,
+                             q_default: float) -> np.ndarray:
+    """q at each sample from the eye-movement model's intervals.
+
+    Each run of samples between saccades (model label 1, 2 or 4) takes one
+    depth: that of the Neon fixation sharing most samples with it. Depth
+    changes only within saccades (label 3) and unmodelled stretches (label
+    0), linearly in time; runs with no Neon fixation are interpolated the
+    same way. A change of depth then cannot add a step to the mapped gaze
+    outside a saccade.
+    """
+    n = t.size
+    fix_of = np.full(n, -1)
+    for k, f in enumerate(F):
+        fix_of[f["idx"]] = k
+    q = np.full(n, np.nan)
+    run = np.isin(label, (1, 2, 4))
+    d = np.diff(np.r_[0, run.astype(int), 0])
+    for a, b in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1) - 1):
+        ks = fix_of[a:b + 1]
+        ks = ks[ks >= 0]
+        if ks.size:
+            q[a:b + 1] = qF[np.bincount(ks).argmax()]
+    known = np.isfinite(q)
+    if known.any():
+        q[~known] = np.interp(t[~known], t[known], q[known])
+    q[~np.isfinite(q)] = q_default
+    return q
+
+
+def map_model_gaze(gaze: pd.DataFrame, eye_states: pd.DataFrame, mapper_gaze: pd.DataFrame,
+                   model_gaze_deg: np.ndarray, model_label: np.ndarray,
+                   geometry: RigGeometry | None = None, *, pixels: WorldPixels | None = None,
+                   tag_frames: dict | None = None, fallback_vergence_bias_deg: float | None = None,
+                   tag_size_m: float | None = None, measured_gaze_deg: np.ndarray | None = None,
+                   ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """Map the eye-movement model's gaze into the world camera.
+
+    The calibration is map_recording's (vergence bias from the tag hold,
+    seating offset, fused depth per Neon fixation), computed from the
+    measured gaze (measured_gaze_deg, n x 2 azimuth/elevation on the Neon
+    gaze grid, e.g. lens-corrected; default gaze.csv). The modelled gaze
+    (model_gaze_deg, same grid, NaN where unmodelled) is then mapped with
+    depth per model interval (depth_per_model_interval).
+
+    Returns:
+        model_table: one row per Neon gaze sample: timestamp [ns], gaze x/y
+            [px] (one-based world pixels), azimuth/elevation [deg] in the
+            world camera, inverse distance [1/m].
+        measured_table: map_recording's table (mapper rows) for the measured
+            gaze, with its quality flags.
+        metadata: map_recording's metadata plus depth_source.
+    """
+    geometry = geometry or load_geometry()
+    pixels = pixels or WorldPixels()
+    s_meas = None if measured_gaze_deg is None else azel_to_vec(measured_gaze_deg[:, 0], measured_gaze_deg[:, 1])
+    c = _calibrate(gaze, eye_states, mapper_gaze, geometry, pixels, tag_frames,
+                   fallback_vergence_bias_deg, tag_size_m, s_override=s_meas)
+    d, F, rig, q_fix, q_prior = c["d"], c["F"], c["rig"], c["q_fix"], c["q_prior"]
+    measured_table, metadata = _mapped_output(
+        c, depth_per_sample(d, F, q_fix, q_prior), pixels, geometry, fallback_vergence_bias_deg)
+    model_gaze_deg = np.asarray(model_gaze_deg, float)
+    if model_gaze_deg.shape != (d["ns"].size, 2):
+        raise ValueError("model_gaze_deg must have one row per Neon gaze sample")
+    q = depth_per_model_interval(d["t"], np.asarray(model_label), F, q_fix, q_prior)
+    s = azel_to_vec(model_gaze_deg[:, 0], model_gaze_deg[:, 1])
+    az, el = rig.world_azel(s, q)
+    px = pixels.to_px(azel_to_vec(az, el))
+    model_table = pd.DataFrame({
+        "timestamp [ns]": d["ns"], "gaze x [px]": px[:, 0], "gaze y [px]": px[:, 1],
+        "azimuth [deg]": az, "elevation [deg]": el, "inverse distance [1/m]": q,
+    })
+    metadata["depth_source"] = "fused depth per Neon fixation, held over each model interval"
+    return model_table, measured_table, metadata
+
+
+def _mapped_output(c: dict, q: np.ndarray, pixels: WorldPixels, geometry: RigGeometry,
+                   fallback_vergence_bias_deg) -> tuple[pd.DataFrame, dict]:
+    """map_recording's table and metadata from a calibration and per-sample depth."""
+    d, F, rig, cal, vinfo, tag, source = (c[k] for k in ("d", "F", "rig", "cal", "vinfo", "tag", "source"))
+    q_prior, ipd = c["q_prior"], c["ipd"]
     az, el = rig.world_azel(d["s"], q)
     W = azel_to_vec(az, el)
     px = pixels.to_px(W)

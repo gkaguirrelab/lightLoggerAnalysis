@@ -107,13 +107,18 @@ def cleaning_defaults() -> dict:
 
 def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
                      lens_distance_m=np.nan, blink_pad_s=np.nan, aperture_mm=np.nan,
-                     min_closed_s=np.nan, model_options: dict | None = None,
+                     min_closed_s=np.nan, mask_rule: str = "events",
+                     model_options: dict | None = None,
                      imu_time_correction=None, time_origin_ns=None,
                      cleaning: dict | None = None) -> dict:
     """Process one recording's Neon export (processEyeData.m).
 
     neon_dir: folder with gaze.csv, 3d_eye_states.csv, blinks.csv, imu.csv.
     activity: scripted activity, which picks the model's settings.
+    mask_rule: "events" (default): blink events (Neon's plus closed-lid
+        blinks with physiological edges) padded by blink_pad_s form the
+        model's mask; "fixture": the parity fixture's mask (raw closed-lid
+        stretch padded).
     imu_time_correction: per-sample IMU clock correction from
         alignClocksFromRoll (IMU commonTCorrected - commonTUncorrected), a
         DataFrame with "timestamp [ns]" and "correction [s]" or an n x 2
@@ -123,6 +128,8 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
     MATLAB's E (blinks as a DataFrame).
     """
     neon_dir = Path(neon_dir)
+    if mask_rule not in ("events", "fixture"):
+        raise ValueError(f"mask_rule must be 'events' or 'fixture', not {mask_rule!r}.")
     prm = em.load_eye_model_parameters()
     mask_p = prm["mask"]
     blink_pad_s = mask_p["blinkPadS"] if np.isnan(blink_pad_s) else float(blink_pad_s)
@@ -212,11 +219,23 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
     with np.errstate(invalid="ignore"):
         closed = ap_mean < aperture_mm
     ca, cb = em._run_edges(closed)
-    keep = tS[cb] - tS[ca] >= min_closed_s
+    if mask_rule == "fixture":
+        keep = tS[cb] - tS[ca] >= min_closed_s
+    else:
+        keep = tS[cb] - tS[ca] + em._median(np.diff(tS)) >= min_closed_s
     ca, cb = ca[keep], cb[keep]
+    bt = _closed_lid_blinks(tS, ap_mean, closed, ca, cb, in_neon, bS, bE)
+
+    # Mask for the model: every blink event padded by blink_pad_s on both
+    # sides (the fixture instead padded the raw closed-lid stretch).
     in_lid = np.zeros(n, bool)
-    for a, b in zip(ca, cb):
-        in_lid[(tS >= tS[a] - blink_pad_s) & (tS <= tS[b] + blink_pad_s)] = True
+    if mask_rule == "fixture":
+        for a, b in zip(ca, cb):
+            in_lid[(tS >= tS[a] - blink_pad_s) & (tS <= tS[b] + blink_pad_s)] = True
+    else:
+        lid = bt["source"].to_numpy() == "lid"
+        for s, e in zip(bt["startS"].to_numpy()[lid], bt["endS"].to_numpy()[lid]):
+            in_lid[(tS >= s - blink_pad_s) & (tS <= e + blink_pad_s)] = True
     not_worn = worn == 0
     missing = np.any(~np.isfinite(Cc), axis=1)
     obscured = in_neon | in_lid | not_worn | missing
@@ -238,8 +257,7 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
     model_gaze = M["gaze"].copy()
     model_gaze[M["label"] == 0] = np.nan
 
-    # 5. Blink table
-    bt = _closed_lid_blinks(tS, ap_mean, closed, ca, cb, in_neon, bS, bE)
+    # 5. Blink table (step 3's events, in Neon ns as well)
     start_ns = t0 + np.array([em._mround(x * 1e9) for x in bt["startS"]], dtype=np.int64)
     end_ns = t0 + np.array([em._mround(x * 1e9) for x in bt["endS"]], dtype=np.int64)
     is_neon = bt["source"].to_numpy() == "neon"
@@ -283,7 +301,7 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
         torsionDeg=torsion, blinkNeon=in_neon_raw, obscuredPhysio=Q["obscured"],
         imuTimeCorrected=imu_corrected,
         settings=dict(lensDistanceM=lens_distance_m, blinkPadS=blink_pad_s,
-                      apertureMm=aperture_mm, minClosedS=min_closed_s,
+                      apertureMm=aperture_mm, minClosedS=min_closed_s, maskRule=mask_rule,
                       model=M["options"], cleaning=P),
     )
 

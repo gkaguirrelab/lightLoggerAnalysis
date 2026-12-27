@@ -62,7 +62,7 @@ def main(folder: Path) -> int:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             E = ep.process_eye_data(m["neonDir"], m["activity"], lens_power_d=lens,
-                                    imu_time_correction=corr)
+                                    imu_time_correction=corr, mask_rule=m.get("maskRule", "events"))
         el = time.perf_counter() - t
         M = E["model"]
         fails = []
@@ -115,7 +115,7 @@ def main(folder: Path) -> int:
 
         status = "PASS" if not fails else "FAIL " + ", ".join(fails)
         ok_all &= not fails
-        print(f"{name} {Path(m['neonDir']).parts[-3]} {m['activity']:<12} lens {lens} "
+        print(f"{name} {Path(m['neonDir']).parts[-3]} {m['activity']:<12} {m.get('maskRule', 'events'):<7} lens {lens} "
               f"corr {corr is not None:d}: {el:4.1f} s | max diff C {dC:.1g} gyro {dG:.1g} "
               f"model {dM:.1g} deg, pupil {dP:.1g} ap {dA:.1g} mm, torsion {dT:.1g} | "
               f"saccades {nS} blinks {nB} | {status}")

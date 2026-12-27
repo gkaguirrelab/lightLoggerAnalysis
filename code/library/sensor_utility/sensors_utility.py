@@ -414,6 +414,10 @@ def _process_raw_world_helper(
         |-- nFloor                        (N, 3) imputed floor counts in RGB order
         `-- nCeiling                      (N, 3) imputed ceiling counts in RGB order
 
+        process_raw_recording then adds the gaze each frame was foveated to:
+        gazeXPx, gazeYPx (N,) one-based px; torsionDeg (N,); gazeTimeS (N,)
+        the frame's mid-exposure, commonTCorrected [s]; gazeValid (N,) bool.
+
         metadata/GKA/worldProcessed/
         |-- agcSettings/
         |   |-- analogGain                          (N,) analog gain
@@ -1601,17 +1605,22 @@ def _is_hdf5_complete(hdf5_path: str | Path) -> bool:
 def _align_gaze_to_raw_world_frames(
     recording_path: str | Path,
     intermediate: h5py.File,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Find the closest cleaned gaze sample for each recorded world frame.
+) -> dict[str, np.ndarray]:
+    """Interpolate the cleaned gaze and torsion at each recorded world frame's mid-exposure.
 
     Args:
         recording_path: Raw GKA recording directory containing the world chunks and config.pkl.
         intermediate: Open intermediate.hdf5 file for the same recording.
 
     Returns:
-        An (N, 2) array of gaze x and y in world camera pixels and an (N,) array
-        of ocular torsion in degrees. Both follow the order of the N frames
-        stored in the raw chunks and retain any NaNs in the selected samples.
+        A dict over the N frames stored in the raw chunks, in their order:
+
+            gaze_xy_px   (N, 2) gaze x and y in world camera pixels (one-based)
+            torsion_deg  (N,) ocular torsion in degrees
+            time_s       (N,) the time gaze was taken at: the frame's
+                         commonTCorrected minus half its exposure [s]
+            valid        (N,) True where time_s lies inside the eye data and
+                         both gaze samples around it are valid (gazeValid)
 
     Raises:
         ValueError: The recorded timestamps do not match the intermediate video,
@@ -1619,8 +1628,15 @@ def _align_gaze_to_raw_world_frames(
             samples differs from the number of gaze timestamps.
 
     Notes:
-        Frames outside the gaze recording use the first or last gaze sample.
-        If a frame falls halfway between two samples, use the earlier one.
+        A frame's timestamp marks the end of the first row's exposure (the
+        Raspberry Pi frame-start interrupt; the shutter is rolling), so its
+        light was collected over the preceding exposure (AGC exposure,
+        microseconds); gaze is taken at the middle of that interval, linearly interpolated
+        between the two eye samples around it (200 Hz). Where either sample is
+        NaN the result is NaN. Frames outside the eye data use the first or
+        last sample, as before, and are marked invalid. The derived clock
+        alignment was fitted on frame timestamps, so it may already absorb a
+        typical half exposure (about 4 ms).
     """
 
     # First, let's get the timestamps for the frames we actually recorded.
@@ -1658,21 +1674,38 @@ def _align_gaze_to_raw_world_frames(
     ):
         raise ValueError(f"Invalid cleaned gaze timestamps in {intermediate.filename}")
 
-    # Find the gaze samples on either side of each frame. If the frame falls
-    # outside the gaze recording, both indices point to the nearest endpoint.
-    right: np.ndarray = np.searchsorted(gaze_time_s, frame_time_s)
+    # Take gaze at the middle of each frame's exposure, which ends at its timestamp.
+    # The camera's own exposure: "cameraExposure" in the modern 6-column
+    # metadata, "exposure" in the legacy 4-column metadata (as in world_util).
+    agc: h5py.Group = intermediate["metadata/GKA/worldVideo/agcSettings"]
+    exposure_us: np.ndarray = agc["cameraExposure" if "cameraExposure" in agc else "exposure"][:]
+    if len(exposure_us) != len(world_time_s):
+        raise ValueError(f"World AGC settings do not match the world frames in {intermediate.filename}")
+    exposure_s: np.ndarray = np.asarray(exposure_us[real_frames], dtype=float) * 1e-6
+    sample_time_s: np.ndarray = frame_time_s - np.where(np.isfinite(exposure_s), exposure_s, 0.0) / 2
+
+    # The two eye samples around each time; outside the eye data both are the endpoint.
+    right: np.ndarray = np.searchsorted(gaze_time_s, sample_time_s)
     left: np.ndarray = np.maximum(right - 1, 0)
     right = np.minimum(right, len(gaze_time_s) - 1)
+    span: np.ndarray = right - left
+    weight: np.ndarray = np.zeros(len(sample_time_s))
+    np.divide(sample_time_s - gaze_time_s[left], gaze_time_s[right] - gaze_time_s[left],
+              out=weight, where=span > 0)
 
-    # Use the closer of the two samples for both gaze and torsion.
-    nearest_indices: np.ndarray = np.where(
-        frame_time_s - gaze_time_s[left] <= gaze_time_s[right] - frame_time_s,
-        left,
-        right,
+    def interpolate(values: np.ndarray) -> np.ndarray:
+        values = np.asarray(values, dtype=float)
+        return values[left] + weight * (values[right] - values[left])
+
+    sample_valid: np.ndarray = np.asarray(gaze["gazeValid"], dtype=bool)
+    gaze_xy_px: np.ndarray = np.column_stack((interpolate(gaze["gazeXPx"]), interpolate(gaze["gazeYPx"])))
+    valid: np.ndarray = (
+        (sample_time_s >= gaze_time_s[0]) & (sample_time_s <= gaze_time_s[-1])
+        & sample_valid[left] & sample_valid[right]
+        & np.all(np.isfinite(gaze_xy_px), axis=1)
     )
-
-    gaze_xy_px: np.ndarray = np.column_stack((gaze["gazeXPx"], gaze["gazeYPx"]))
-    return gaze_xy_px[nearest_indices], gaze["torsionDeg"][nearest_indices]
+    return dict(gaze_xy_px=gaze_xy_px, torsion_deg=interpolate(gaze["torsionDeg"]),
+                time_s=sample_time_s, valid=valid)
 
 
 def process_raw_recording(
@@ -1861,6 +1894,7 @@ def process_raw_recording(
         # Start each output with the intermediate recording, excluding the three source videos.
         gaze_per_file: list[np.ndarray] = []
         torsion_per_file: list[np.ndarray | None] = []
+        frame_gaze_per_file: list[dict[str, np.ndarray]] = []
         for processed_filepath, use_median in zip(build_paths, median_flags):
             processed_filepath.parent.mkdir(parents=True, exist_ok=True)
             with h5py.File(processed_filepath, "w") as output:
@@ -1873,19 +1907,20 @@ def process_raw_recording(
                         name: intermediate["GKA/worldVideo"][name][:]
                         for name in ("commonTUncorrected", "commonTCorrected")
                     }
-                    gaze_xy_px, torsion_deg = _align_gaze_to_raw_world_frames(path_to_raw, intermediate)
+                    frame_gaze: dict[str, np.ndarray] = _align_gaze_to_raw_world_frames(path_to_raw, intermediate)
+                    gaze_xy_px = frame_gaze["gaze_xy_px"]
+                    torsion_deg = frame_gaze["torsion_deg"]
 
                     # For the median gaze video, use the same gaze position and the same
-                    # torsion for every frame, so the eye holds one fixed orientation.
+                    # torsion for every frame, so the eye holds one fixed orientation:
+                    # the medians over frames with valid gaze.
                     if use_median:
-                        gaze_xy_px[:] = np.nanmedian(gaze_xy_px, axis=0)
-                        if torsion_deg is not None:
-                            torsion_deg = np.full_like(
-                                np.asarray(torsion_deg, dtype=float),
-                                np.nanmedian(torsion_deg),
-                            )
+                        valid: np.ndarray = frame_gaze["valid"]
+                        gaze_xy_px = np.tile(np.nanmedian(gaze_xy_px[valid], axis=0), (len(gaze_xy_px), 1))
+                        torsion_deg = np.full(len(torsion_deg), np.nanmedian(torsion_deg[valid]))
                     gaze_per_file.append(gaze_xy_px)
                     torsion_per_file.append(torsion_deg)
+                    frame_gaze_per_file.append(dict(frame_gaze, gaze_xy_px=gaze_xy_px, torsion_deg=torsion_deg))
 
                     # Exclude the intermediate videos from the processed file.
                     videos_to_skip: dict[str, set[str]] = {
@@ -1923,6 +1958,21 @@ def process_raw_recording(
             anti_alias_sigma_deg=anti_alias_sigma_deg,
             timing_log=log,
         )
+
+        # Store the gaze each frame was foveated to, when it was taken and
+        # whether it is valid (in the median file, gaze and torsion are the
+        # medians; time and validity still describe the eye data).
+        for processed_filepath, frame_gaze in zip(build_paths, frame_gaze_per_file):
+            with h5py.File(processed_filepath, "r+") as output:
+                world_group: h5py.Group = output["GKA/worldProcessed"]
+                for name in ("gazeXPx", "gazeYPx", "torsionDeg", "gazeTimeS", "gazeValid"):
+                    if name in world_group:
+                        del world_group[name]
+                world_group.create_dataset("gazeXPx", data=frame_gaze["gaze_xy_px"][:, 0])
+                world_group.create_dataset("gazeYPx", data=frame_gaze["gaze_xy_px"][:, 1])
+                world_group.create_dataset("torsionDeg", data=np.asarray(frame_gaze["torsion_deg"], dtype=float))
+                world_group.create_dataset("gazeTimeS", data=frame_gaze["time_s"])
+                world_group.create_dataset("gazeValid", data=frame_gaze["valid"])
 
         # The MS fit depends only on world timestamps and RGB averages, which
         # are the same in every file: fit once, then copy the results.
