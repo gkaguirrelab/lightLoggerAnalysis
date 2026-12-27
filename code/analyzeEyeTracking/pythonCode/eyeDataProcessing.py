@@ -5,6 +5,9 @@ the reference: its header documents every step, option and output. In short,
 for one recording's Neon export (gaze.csv, 3d_eye_states.csv, blinks.csv,
 imu.csv) on the gaze timebase (200 Hz):
 
+0. a uniform grid: Neon's dropped samples (gaps over 1.5 samples, up to
+   max_insert_gap_s) inserted with NaN gaze, obscured (reasons "missing"
+   and "inserted"), so the model fills gaze across them;
 1. raw gaze (cyclopean deg; each eye's scene-camera px put in deg by a linear
    fit of the cyclopean azimuth on x and elevation on y);
 2. spectacle-lens correction (each eye's angle from straight ahead scaled by
@@ -55,7 +58,11 @@ def neon_lens_power(subject: str, path: str | Path = LENS_POWER_PATH) -> np.ndar
 
 
 REASON_NAMES = ("neonBlink", "closedLid", "notWorn", "missing", "spike",
-                "pupilTransient", "lidTransient")
+                "pupilTransient", "lidTransient", "inserted")
+
+# Longest gap between Neon gaze samples filled with inserted samples (s);
+# a longer gap stays a break in the eye-movement model.
+MAX_INSERT_GAP_S = 0.05
 
 
 def cleaning_defaults() -> dict:
@@ -108,6 +115,7 @@ def cleaning_defaults() -> dict:
 def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
                      lens_distance_m=np.nan, blink_pad_s=np.nan, aperture_mm=np.nan,
                      min_closed_s=np.nan, mask_rule: str = "events",
+                     max_insert_gap_s: float = MAX_INSERT_GAP_S,
                      model_options: dict | None = None,
                      imu_time_correction=None, time_origin_ns=None,
                      cleaning: dict | None = None) -> dict:
@@ -119,6 +127,11 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
         blinks with physiological edges) padded by blink_pad_s form the
         model's mask; "fixture": the parity fixture's mask (raw closed-lid
         stretch padded).
+    max_insert_gap_s: gaps between Neon gaze samples longer than 1.5
+        samples and up to this long (default 0.05 s) are filled with
+        inserted samples (uniform_gaze_grid), so the output is on a uniform
+        grid; inserted samples have NaN gaze, pupil and aperture and are
+        obscured (reasons "missing" and "inserted"). 0: no insertion.
     imu_time_correction: per-sample IMU clock correction from
         alignClocksFromRoll (IMU commonTCorrected - commonTUncorrected), a
         DataFrame with "timestamp [ns]" and "correction [s]" or an n x 2
@@ -151,12 +164,20 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
         raise FileNotFoundError(f"{neon_dir}: imu.csv is needed for the model.")
     imu = _read_neon(neon_dir / "imu.csv")
 
-    t_ns = gaze["timestamp [ns]"].to_numpy(np.int64)
-    if not np.all(np.diff(t_ns) > 0):
+    t_neon_ns = gaze["timestamp [ns]"].to_numpy(np.int64)
+    if not np.all(np.diff(t_neon_ns) > 0):
         raise ValueError("gaze.csv timestamps are not increasing.")
-    t0 = np.int64(t_ns[0]) if time_origin_ns is None else np.int64(time_origin_ns)
+    t0 = np.int64(t_neon_ns[0]) if time_origin_ns is None else np.int64(time_origin_ns)
+    dt_neon = em._median(np.diff((t_neon_ns - t0).astype(float) / 1e9))
+    fs = 1 / dt_neon
+
+    # Uniform grid: Neon's dropped samples (gaps up to max_insert_gap_s) are
+    # inserted with NaN gaze, eye states and worn; they are obscured (reason
+    # "missing", also "inserted"), and longer gaps stay breaks in the model.
+    t_ns, inserted = uniform_gaze_grid(t_neon_ns, fs, max_insert_gap_s)
+    gaze = gaze.set_axis(np.flatnonzero(~inserted)).reindex(np.arange(t_ns.size))
+    gaze["timestamp [ns]"] = t_ns
     tS = (t_ns - t0).astype(float) / 1e9
-    fs = 1 / em._median(np.diff(tS))
     n = tS.size
 
     C = gaze[["azimuth [deg]", "elevation [deg]"]].to_numpy(float)
@@ -171,7 +192,7 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
                          gaze["gaze mono left y [px]"].to_numpy(float) * sy[0] + sy[1]])
     R = np.column_stack([gaze["gaze mono right x [px]"].to_numpy(float) * sx[0] + sx[1],
                          gaze["gaze mono right y [px]"].to_numpy(float) * sy[0] + sy[1]])
-    worn = gaze["worn"].to_numpy(float) if "worn" in gaze else np.ones(n)
+    worn = gaze["worn"].to_numpy(float) if "worn" in gaze else np.where(inserted, np.nan, 1.0)
     fixation_id = gaze["fixation id"].to_numpy(float)
 
     # eye states on the gaze timebase (Neon writes both at the same times)
@@ -180,8 +201,8 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
     pos = np.clip(np.searchsorted(u_ns, t_ns), 0, max(u_ns.size - 1, 0))
     tf = (u_ns[pos] == t_ns) if u_ns.size else np.zeros(n, bool)
     loc = first[pos]
-    if tf.mean() < 0.99:
-        warnings.warn(f"{neon_dir}: {100 * np.mean(~tf):.1f}% of gaze samples have no eye state.",
+    if tf[~inserted].mean() < 0.99:
+        warnings.warn(f"{neon_dir}: {100 * np.mean(~tf[~inserted]):.1f}% of gaze samples have no eye state.",
                       stacklevel=2)
 
     def on_gaze(col):
@@ -217,12 +238,12 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
         in_neon[(tS >= s - blink_pad_s) & (tS <= e + blink_pad_s)] = True
         in_neon_raw[(tS >= s) & (tS <= e)] = True
     with np.errstate(invalid="ignore"):
-        closed = ap_mean < aperture_mm
+        closed = bridge_inserted(ap_mean < aperture_mm, inserted)
     ca, cb = em._run_edges(closed)
     if mask_rule == "fixture":
         keep = tS[cb] - tS[ca] >= min_closed_s
     else:
-        keep = tS[cb] - tS[ca] + em._median(np.diff(tS)) >= min_closed_s
+        keep = tS[cb] - tS[ca] + dt_neon >= min_closed_s
     ca, cb = ca[keep], cb[keep]
     bt = _closed_lid_blinks(tS, ap_mean, closed, ca, cb, in_neon, bS, bE)
 
@@ -270,7 +291,7 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
 
     # 6. Pupil and eyelid aperture
     Q = _clean_pupil_aperture(t_ns, tS, fs, pupil_l, pupil_r, ap_l, ap_r,
-                              b_start_ns, b_end_ns, P)
+                              b_start_ns, b_end_ns, P, inserted)
 
     # 7. Counter-roll torsion
     torsion = np.zeros(n)
@@ -283,7 +304,8 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
         torsion[np.isnan(torsion)] = 0
 
     # Reasons and output
-    bits = (in_neon, in_lid, not_worn, missing, M["spike"], Q["pupilTransient"], Q["lidTransient"])
+    bits = (in_neon, in_lid, not_worn, missing, M["spike"], Q["pupilTransient"], Q["lidTransient"],
+            inserted)
     reason = np.zeros(n, np.uint8)
     for k, b in enumerate(bits):
         reason |= (np.asarray(b, bool).astype(np.uint8) << k)
@@ -291,6 +313,8 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
     M = dict(M, gaze=model_gaze)
     return dict(
         timestampNs=t_ns, tS=tS, timeOriginNs=t0, fs=fs, activity=activity,
+        inserted=inserted, nInserted=int(inserted.sum()),
+        nInsertedGaps=int(em._run_edges(inserted)[0].size),
         raw=dict(C=C, L=L, R=R, gazePx=np.column_stack([gx, gy]), worn=worn,
                  fixationId=fixation_id, pxToDeg=px_to_deg),
         lens=dict(powerD=lens_p, distanceM=lens_distance_m,
@@ -302,6 +326,7 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
         imuTimeCorrected=imu_corrected,
         settings=dict(lensDistanceM=lens_distance_m, blinkPadS=blink_pad_s,
                       apertureMm=aperture_mm, minClosedS=min_closed_s, maskRule=mask_rule,
+                      maxInsertGapS=max_insert_gap_s,
                       model=M["options"], cleaning=P),
     )
 
@@ -309,6 +334,44 @@ def process_eye_data(neon_dir, activity: str, *, lens_power_d=(np.nan, np.nan),
 # ---------------------------------------------------------------------------
 # Steps
 # ---------------------------------------------------------------------------
+
+def uniform_gaze_grid(t_ns: np.ndarray, fs: float, max_gap_s: float) -> tuple[np.ndarray, np.ndarray]:
+    """Neon gaze times with dropped samples inserted (uniformGazeGrid in processEyeData.m).
+
+    A gap between consecutive samples longer than 1.5 samples (the model's
+    break rule) and at most max_gap_s gets round(gap * fs) - 1 samples,
+    evenly spaced in it (ns, rounded). Returns the times (int64) and a mask
+    of the inserted samples; the original samples keep their times.
+    """
+    t_ns = np.asarray(t_ns, np.int64)
+    d_ns = np.diff(t_ns)
+    d = d_ns.astype(float) / 1e9
+    k = np.zeros(d.size, np.int64)
+    fill = (d > 1.5 / fs) & (d <= max_gap_s)
+    k[fill] = np.maximum(1, np.array([em._mround(x * fs) for x in d[fill]], np.int64) - 1)
+    n = t_ns.size + int(k.sum())
+    out = np.empty(n, np.int64)
+    inserted = np.zeros(n, bool)
+    pos = np.arange(t_ns.size) + np.concatenate([[0], np.cumsum(k)])
+    out[pos] = t_ns
+    for i in np.flatnonzero(k):
+        for j in range(1, k[i] + 1):
+            out[pos[i] + j] = t_ns[i] + np.int64(em._mround(float(d_ns[i]) * j / (k[i] + 1)))
+            inserted[pos[i] + j] = True
+    return out, inserted
+
+
+def bridge_inserted(mask: np.ndarray, inserted: np.ndarray) -> np.ndarray:
+    """mask at each run of inserted samples set to (sample before) & (sample after).
+
+    Keeps a threshold run (closed lid, low aperture) whole across a dropout,
+    as it was on Neon's own samples.
+    """
+    out = np.asarray(mask, bool).copy()
+    for a, b in zip(*em._run_edges(inserted)):
+        out[a:b + 1] = (out[a - 1] if a > 0 else False) and (out[b + 1] if b < out.size - 1 else False)
+    return out
+
 
 def _read_neon(f: Path) -> pd.DataFrame:
     if not f.is_file():
@@ -488,7 +551,8 @@ def _window_minmax(v, w0, w1):
     return (np.nan, np.nan) if s.size == 0 else (s.min(), s.max())
 
 
-def _clean_pupil_aperture(t_ns, t_sec, fs, pupil_l, pupil_r, ap_l, ap_r, b_start_ns, b_end_ns, P):
+def _clean_pupil_aperture(t_ns, t_sec, fs, pupil_l, pupil_r, ap_l, ap_r, b_start_ns, b_end_ns, P,
+                          inserted=None):
     """Pupil and eyelid aperture cleaning (cleanPupilAperture in processEyeData.m)."""
     r = em._mround
     n = t_ns.size
@@ -530,6 +594,8 @@ def _clean_pupil_aperture(t_ns, t_sec, fs, pupil_l, pupil_r, ap_l, ap_r, b_start
     # sustained low aperture
     with np.errstate(invalid="ignore"):
         low = ~is_blink & (ap_raw < P["aperture_blink_thresh_mm"])
+    if inserted is not None:
+        low = bridge_inserted(low, inserted) & ~is_blink
     low_ap = np.zeros(n, bool)
     for a, b in zip(*em._run_edges(low)):
         if (t_sec[b] - t_sec[a]) + 1 / fs >= P["min_aperture_blink_dur_s"]:

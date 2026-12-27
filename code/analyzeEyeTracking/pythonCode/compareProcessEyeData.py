@@ -78,6 +78,8 @@ def main(folder: Path) -> int:
             return d
 
         eq("timestampNs", E["timestampNs"], m["timestampNs"])
+        if "inserted" in m:
+            eq("inserted", E["inserted"], m["inserted"].astype(bool))
         close("tS", E["tS"], m["tS"], TOL["s"])
         close("pxToDeg", E["raw"]["pxToDeg"], m["pxToDeg"], TOL["rel"])
         close("rawL", E["raw"]["L"], m["rawL"], TOL["deg"])

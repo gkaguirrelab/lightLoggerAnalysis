@@ -206,7 +206,8 @@ def process_subjects(
                 data_activity_dir: pathlib.Path = pathlib.Path(data_dir) / label
 
                 intermediate_files_missing: bool = any(
-                    not sensors_utility._is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
+                    not sensors_utility._is_hdf5_current(data_activity_dir / number / "intermediate.hdf5",
+                                                         "intermediate")
                     for number in gka_recording_numbers
                 )
 
@@ -478,7 +479,8 @@ def process_activities(
                 data_activity_dir: pathlib.Path = pathlib.Path(data_dir) / label
 
                 intermediate_files_missing: bool = any(
-                    not sensors_utility._is_hdf5_complete(data_activity_dir / number / "intermediate.hdf5")
+                    not sensors_utility._is_hdf5_current(data_activity_dir / number / "intermediate.hdf5",
+                                                         "intermediate")
                     for number in gka_recording_numbers
                 )
 
@@ -1533,6 +1535,7 @@ def _model_eye_data(eye_data_dir: pathlib.Path, mapper_data_dir: pathlib.Path, s
         eye_data_dir, activity_name, lens_power_d=lens_power_d, imu_time_correction=correction,
     )
     M: dict = E["model"]
+    neon_rows: np.ndarray = ~E["inserted"]   # gaze.csv's samples on the eye grid
     with (mapper_data_dir / "rig_tag_frames.pkl").open("rb") as tag_file:
         tag_frames: dict = pickle.load(tag_file)
     model_world, measured_world, rig_metadata = rig_gaze_mapping.map_model_gaze(
@@ -1543,7 +1546,8 @@ def _model_eye_data(eye_data_dir: pathlib.Path, mapper_data_dir: pathlib.Path, s
         rig_gaze_mapping.load_geometry(),
         tag_frames=tag_frames,
         fallback_vergence_bias_deg=rig_gaze_mapping.load_vergence_bias_prior(),
-        measured_gaze_deg=E["lens"]["C"],
+        measured_gaze_deg=E["lens"]["C"][neon_rows],
+        model_timestamps_ns=E["timestampNs"],
     )
     if not np.array_equal(model_world["timestamp [ns]"].to_numpy(np.int64), E["timestampNs"]):
         raise ValueError("The rig mapping and the eye processing use different gaze timelines.")
@@ -1554,7 +1558,8 @@ def _model_eye_data(eye_data_dir: pathlib.Path, mapper_data_dir: pathlib.Path, s
     gaze_valid: np.ndarray = (label > 0) & np.all(np.isfinite(px), axis=1)
 
     # Same columns as the earlier cleaned_eye_data.csv (gaze is now the
-    # modelled gaze, on every Neon gaze sample), plus the model's label.
+    # modelled gaze, on the uniform eye grid: every Neon gaze sample plus the
+    # samples inserted where Neon dropped some), plus the model's label.
     cleaned: pd.DataFrame = pd.DataFrame({
         "time [s]": E["tS"],
         "timestamp [ns]": E["timestampNs"],
@@ -1571,7 +1576,7 @@ def _model_eye_data(eye_data_dir: pathlib.Path, mapper_data_dir: pathlib.Path, s
         "gaze valid": gaze_valid.astype(np.int8),
     })
 
-    # Every stage of the gaze on the Neon gaze grid.
+    # Every stage of the gaze on the eye grid.
     raw, lens = E["raw"], E["lens"]
     gyro: np.ndarray = E["modelInput"]["gyro"]
     model_data: pd.DataFrame = pd.DataFrame({
@@ -1607,6 +1612,13 @@ def _model_eye_data(eye_data_dir: pathlib.Path, mapper_data_dir: pathlib.Path, s
         "n_small_saccades": M["nSmallSaccades"], "n_merged_intervals": M["nMergedIntervals"],
         "fractions": M["fractions"], "model_options": options,
         "mask": {key: E["settings"][key] for key in ("blinkPadS", "apertureMm", "minClosedS", "maskRule")},
+        "grid": "uniform: Neon's gaze samples plus samples inserted in each gap longer than 1.5 samples "
+                "and at most maxInsertGapS (round(gap * fs) - 1, evenly spaced; NaN gaze, pupil and "
+                "aperture; obscured with reasons missing and inserted); longer gaps stay breaks",
+        "max_insert_gap_s": E["settings"]["maxInsertGapS"],
+        "n_inserted_samples": E["nInserted"],
+        "n_inserted_gaps": E["nInsertedGaps"],
+        "n_neon_samples": int(neon_rows.sum()),
         "blinks": "Neon's blinks plus closed-lid blinks Neon missed, with physiological edges "
                   "(as loadBlinkEvents in visualDietAnalysis); the model's mask is every blink "
                   "padded by blinkPadS on both sides, plus not worn and missing gaze",
@@ -1642,19 +1654,24 @@ def _write_model_eye_data(intermediate: h5py.File, eye: dict, gaze_common_t: np.
     rows, with its quality flags); metadata under Neon/eyeCleaning,
     Neon/eyeModel and rigGazeMapping.
     """
-    if not np.array_equal(eye["E"]["timestampNs"], gaze_timestamps_ns):
+    neon_rows: np.ndarray = ~eye["E"]["inserted"]
+    if not np.array_equal(eye["E"]["timestampNs"][neon_rows], gaze_timestamps_ns):
         raise ValueError("Eye-model timestamps differ from gaze.csv in the intermediate file.")
 
     def to_common(ns: np.ndarray) -> np.ndarray:
         return np.interp(np.asarray(ns, float), gaze_timestamps_ns.astype(float), gaze_common_t)
+
+    # common times on the eye grid: gaze.csv's own, interpolated at inserted samples
+    grid_common_t: np.ndarray = to_common(eye["E"]["timestampNs"])
+    grid_common_t[neon_rows] = gaze_common_t
 
     cleaned_group: h5py.Group = intermediate.require_group("Neon/eyeData").create_group("cleaned")
     _write_hdf5_table(cleaned_group, "data", eye["cleaned"])
     model_group: h5py.Group = intermediate["Neon/eyeData"].create_group("model")
     _write_hdf5_table(model_group, "data", eye["model_data"])
     for group in (cleaned_group, model_group):
-        group.create_dataset("commonTUncorrected", data=gaze_common_t)
-        group.create_dataset("commonTCorrected", data=gaze_common_t)
+        group.create_dataset("commonTUncorrected", data=grid_common_t)
+        group.create_dataset("commonTCorrected", data=grid_common_t)
 
     t0_ns: int = int(eye["E"]["timeOriginNs"])
     for name, table in (("saccades", eye["saccades"]), ("blinkFills", eye["blink_fills"])):
@@ -1822,19 +1839,25 @@ def generate_intermediate_hdf5(processing_dir: str,
         lag and drift used. offsetWorld, offsetScene, rotation and uncertainty
         hold this recording's own head-roll fit, kept as a diagnostic only
         (reliable only when walking). The root attribute completed
-        records a successful write. metadata/egocentricMapper stores the contents of
+        records a successful write; intermediateFormatVersion
+        (sensors_utility.INTERMEDIATE_FORMAT_VERSION) the layout version.
+        metadata/egocentricMapper stores the contents of
         egocentric_mapper_metadata.pkl.
 
         Eye data (eyeDataProcessing.process_eye_data, after the clock
         correction, with the gyro and torsion on the corrected IMU clock):
-        cleaned/data has one row per Neon gaze sample with the columns of the
+        cleaned/data and model/data are on a uniform grid: one row per Neon
+        gaze sample, plus samples inserted where Neon dropped one or more
+        (gaps over 1.5 samples and up to metadata/Neon/eyeModel/maxInsertGapS,
+        0.05 s; obscuredReason bit "inserted", count nInsertedSamples), so the
+        model can fill gaze across them. cleaned/data has the columns of the
         earlier cleaning (timeS, timestampNs, pupilDiameterMm, eyelidApertureMm,
         eyelidApertureDifferenceMm, gazeXPx, gazeYPx, torsionDeg, blink,
         obscured) plus obscuredReason, modelLabel and gazeValid. gazeX/YPx is
         the eye-movement model's gaze mapped by the rig geometry (NaN where the
         model leaves gaze unmodelled, label 0); blink is inside a Neon blink;
         obscured is the model's mask (every blink in model/blinks padded 50 ms
-        on both sides, not worn, missing gaze), whose bits obscuredReason gives (names in
+        on both sides, not worn, missing gaze, inserted samples), whose bits obscuredReason gives (names in
         metadata/Neon/eyeModel/reasonNames). model/data holds every stage of
         the gaze: raw, lens-corrected, modelled, world-camera angles and
         pixels, inverse distance, head-driven eye velocity and the gyro on the
@@ -1951,7 +1974,7 @@ def _generate_intermediate_hdf5_files(
                 )
 
                 # Only skip completed recordings when we are not overwriting existing files
-                if not overwrite_existing and sensors_utility._is_hdf5_complete(hdf5_output_path):
+                if not overwrite_existing and sensors_utility._is_hdf5_current(hdf5_output_path, "intermediate"):
                     continue
 
                 # Both GKA sensors store timestamps in the same raw recording directory.
@@ -2345,6 +2368,7 @@ def _generate_intermediate_hdf5_files(
                     }
                     sensors_utility._write_hdf5_metadata(metadata_alignment_group, roll_metadata)
 
+                    intermediate_output.attrs["intermediateFormatVersion"] = sensors_utility.INTERMEDIATE_FORMAT_VERSION
                     intermediate_output.attrs["completed"] = True
                 log(f"  built in {time.perf_counter() - build_start:.0f} s "
                     f"({build_path.stat().st_size / 1e9:.1f} GB)")
@@ -2487,7 +2511,7 @@ def run_transformation_pipeline(src_dir: str="/Volumes/FLIC_raw/NEWscriptedIndoo
                     local_intermediate: pathlib.Path = (
                         pathlib.Path(local_intermediate_dir) / intermediate_filepath.relative_to(data_dir)
                     )
-                    if sensors_utility._is_hdf5_complete(local_intermediate):
+                    if sensors_utility._is_hdf5_current(local_intermediate, "intermediate"):
                         intermediate_source = local_intermediate
 
                 if verbose:

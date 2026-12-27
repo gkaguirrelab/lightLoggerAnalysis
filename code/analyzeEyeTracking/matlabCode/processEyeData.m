@@ -2,7 +2,9 @@ function E = processEyeData(neonDir, activity, options)
 %processEyeData  Clean Neon eye data and model gaze, on Neon's clock.
 %   E = processEyeData(neonDir, activity) reads one recording's Neon export
 %   (gaze.csv, 3d_eye_states.csv, blinks.csv, imu.csv in neonDir) and
-%   returns the eye data on the gaze timebase (200 Hz): gaze at every
+%   returns the eye data on the gaze timebase (200 Hz; Neon's dropped
+%   samples inserted, so the grid is uniform up to gaps over
+%   maxInsertGapS): gaze at every
 %   stage, the obscured mask with its reasons, the eye-movement model's
 %   gaze and labels, a blink table, cleaned pupil and eyelid aperture, and
 %   counter-roll torsion. activity is the scripted activity (walkOutdoor,
@@ -14,6 +16,18 @@ function E = processEyeData(neonDir, activity, options)
 %   and step. Gaze is now modelled before the rig mapping (decided 26 Dec
 %   2026; handoff 2026-12-26_eyeProcessing.md from visualDietAnalysis):
 %
+%   0. Uniform grid (27 Dec 2026, handoff 2026-12-27_eyeSampleDropouts.md
+%      from visualDietAnalysis). Neon sometimes drops one or two gaze
+%      samples, at times every 50 ms for a minute. The model breaks its
+%      record wherever samples are more than 1.5 sampling intervals apart,
+%      and will not fill gaze through an obscured stretch next to a break,
+%      so such a run lost the gaze of nearly every blink in it. Each gap
+%      longer than 1.5 samples and at most maxInsertGapS (0.05 s) now gets
+%      round(gap * fs) - 1 evenly spaced samples (uniformGazeGrid) with NaN
+%      gaze, eye states and worn. They are obscured (reasons "missing" and
+%      "inserted") and modelled like any other obscured stretch; longer gaps
+%      remain breaks. Thresholded runs (closed lid, low aperture) are kept
+%      whole across inserted samples (bridgeInserted), as on Neon's samples.
 %   1. Raw gaze. Neon's cyclopean azimuth and elevation (deg) and each
 %      eye's gaze. Neon gives the monocular gaze only in scene-camera
 %      pixels; it is put in degrees by a linear fit of the cyclopean
@@ -80,6 +94,8 @@ function E = processEyeData(neonDir, activity, options)
 %                    model's settings (eyeModelParameters).
 %     maskRule       "events" (default: blink events padded, as above) or
 %                    "fixture" (the parity fixture's mask)
+%     maxInsertGapS  longest gap between gaze samples filled with inserted
+%                    samples, s (default 0.05; 0: none inserted)
 %     modelOptions   struct of fitEyeMovementModel options that override
 %                    eyeModelParameters (default none)
 %     imuTimeCorrection  per-sample IMU clock correction from
@@ -96,6 +112,8 @@ function E = processEyeData(neonDir, activity, options)
 %
 %   E fields:
 %     timestampNs (int64), tS, fs, activity
+%     inserted       true for samples inserted in Neon's gaps (step 0);
+%                    nInserted, nInsertedGaps their counts
 %     raw            C, L, R (deg), gazePx (Neon scene px), worn,
 %                    fixationId, pxToDeg
 %     lens           powerD, factor [left right cyclopean], C, L, R
@@ -126,6 +144,7 @@ arguments
     options.apertureMm (1,1) double = NaN
     options.minClosedS (1,1) double = NaN
     options.maskRule (1,1) string {mustBeMember(options.maskRule, ["events" "fixture"])} = "events"
+    options.maxInsertGapS (1,1) double {mustBeNonnegative} = 0.05
     options.modelOptions (1,1) struct = struct()
     options.imuTimeCorrection = []
     options.timeOriginNs = []
@@ -156,31 +175,37 @@ imuFile = fullfile(neonDir, "imu.csv");
 assert(isfile(imuFile), "processEyeData:noImu", "%s: imu.csv is needed for the model.", neonDir);
 imu = readNeon(imuFile);
 
-tNs = gaze.("timestamp [ns]");
-assert(all(diff(tNs) > 0), "processEyeData:time", "gaze.csv timestamps are not increasing.");
-t0 = tNs(1);
+tNeonNs = gaze.("timestamp [ns]");
+assert(all(diff(tNeonNs) > 0), "processEyeData:time", "gaze.csv timestamps are not increasing.");
+t0 = tNeonNs(1);
 if ~isempty(options.timeOriginNs), t0 = int64(options.timeOriginNs); end
-tS = double(tNs - t0) / 1e9;
-fs = 1 / median(diff(tS));
-n = numel(tS);
+dtNeon = median(diff(double(tNeonNs - t0) / 1e9));
+fs = 1 / dtNeon;
 
-C = [gaze.("azimuth [deg]") gaze.("elevation [deg]")];
-gx = gaze.("gaze x [px]"); gy = gaze.("gaze y [px]");
+% 0. Uniform grid: Neon's dropped samples (gaps up to maxInsertGapS)
+% inserted with NaN gaze, eye states and worn
+[tNs, inserted] = uniformGazeGrid(tNeonNs, fs, options.maxInsertGapS);
+tS = double(tNs - t0) / 1e9;
+n = numel(tS);
+onGrid = @(v) assignAt(nan(n, 1), ~inserted, v);
+
+C = [onGrid(gaze.("azimuth [deg]")) onGrid(gaze.("elevation [deg]"))];
+gx = onGrid(gaze.("gaze x [px]")); gy = onGrid(gaze.("gaze y [px]"));
 okS = all(isfinite([C gx gy]), 2);
 sx = [gx(okS) ones(nnz(okS), 1)] \ C(okS, 1);
 sy = [gy(okS) ones(nnz(okS), 1)] \ C(okS, 2);
 pxToDeg = [sx(:)'; sy(:)'];
-L = [gaze.("gaze mono left x [px]") * sx(1) + sx(2), gaze.("gaze mono left y [px]") * sy(1) + sy(2)];
-R = [gaze.("gaze mono right x [px]") * sx(1) + sx(2), gaze.("gaze mono right y [px]") * sy(1) + sy(2)];
-worn = ones(n, 1);
-if ismember("worn", gaze.Properties.VariableNames), worn = gaze.worn; end
-fixationId = gaze.("fixation id");
+L = [onGrid(gaze.("gaze mono left x [px]")) * sx(1) + sx(2), onGrid(gaze.("gaze mono left y [px]")) * sy(1) + sy(2)];
+R = [onGrid(gaze.("gaze mono right x [px]")) * sx(1) + sx(2), onGrid(gaze.("gaze mono right y [px]")) * sy(1) + sy(2)];
+worn = onGrid(ones(numel(tNeonNs), 1));
+if ismember("worn", gaze.Properties.VariableNames), worn = onGrid(gaze.worn); end
+fixationId = onGrid(gaze.("fixation id"));
 
 % eye states on the gaze timebase (Neon writes both at the same times)
 [tf, loc] = ismember(tNs, eye.("timestamp [ns]"));
-if mean(tf) < 0.99
+if mean(tf(~inserted)) < 0.99
     warning("processEyeData:eyeStates", "%s: %.1f%% of gaze samples have no eye state.", ...
-        neonDir, 100 * mean(~tf));
+        neonDir, 100 * mean(~tf(~inserted)));
 end
 onGaze = @(v) assignAt(nan(n, 1), tf, v(loc(tf)));
 pupilL = onGaze(eye.("pupil diameter left [mm]"));
@@ -211,12 +236,12 @@ for k = 1:numel(bS)
     inNeonBlink(tS >= bS(k) - options.blinkPadS & tS <= bE(k) + options.blinkPadS) = true;
     inNeonBlinkRaw(tS >= bS(k) & tS <= bE(k)) = true;
 end
-closed = apMean < options.apertureMm;
+closed = bridgeInserted(apMean < options.apertureMm, inserted);
 [ca, cb] = runEdges(closed);
 if options.maskRule == "fixture"
     keepC = tS(cb) - tS(ca) >= options.minClosedS;
 else
-    keepC = tS(cb) - tS(ca) + median(diff(tS)) >= options.minClosedS;
+    keepC = tS(cb) - tS(ca) + dtNeon >= options.minClosedS;
 end
 ca = ca(keepC); cb = cb(keepC);
 blinkTable = closedLidBlinks(tS, apMean, closed, ca, cb, inNeonBlink, bS, bE);
@@ -263,7 +288,7 @@ blinkTable.endNs(isNeon) = blinks.("end timestamp [ns]")(iN);
 blinkTable = blinkTable(:, ["startNs" "endNs" "startS" "endS" "source"]);
 
 %% 6. Pupil and eyelid aperture (cleaning as before)
-Q = cleanPupilAperture(tNs, tS, fs, pupilL, pupilR, apL, apR, blinks, P);
+Q = cleanPupilAperture(tNs, tS, fs, pupilL, pupilR, apL, apR, blinks, P, inserted);
 
 %% 7. Counter-roll torsion
 torsionDeg = zeros(n, 1);
@@ -277,8 +302,8 @@ end
 
 %% Reasons and output
 reasonNames = ["neonBlink" "closedLid" "notWorn" "missing" "spike" ...
-    "pupilTransient" "lidTransient"];
-bits = [inNeonBlink inLid notWorn missing M.spike Q.pupilTransient Q.lidTransient];
+    "pupilTransient" "lidTransient" "inserted"];
+bits = [inNeonBlink inLid notWorn missing M.spike Q.pupilTransient Q.lidTransient inserted];
 reason = zeros(n, 1, "uint8");
 for k = 1:numel(reasonNames)
     reason = bitor(reason, uint8(bits(:, k)) * uint8(2^(k - 1)));
@@ -290,6 +315,9 @@ E.tS = tS;
 E.timeOriginNs = t0;
 E.fs = fs;
 E.activity = activity;
+E.inserted = inserted;
+E.nInserted = nnz(inserted);
+E.nInsertedGaps = numel(runEdges(inserted));
 E.raw = struct(C=C, L=L, R=R, gazePx=[gx gy], worn=worn, fixationId=fixationId, pxToDeg=pxToDeg);
 E.lens = struct(powerD=lensP, distanceM=options.lensDistanceM, factor=[kEye kC], C=Cc, L=Lc, R=Rc);
 E.mask = struct(obscured=obscured, reason=reason, reasonNames=reasonNames);
@@ -306,7 +334,7 @@ E.obscuredPhysio = Q.obscured;
 E.imuTimeCorrected = imuCorrected;
 E.settings = struct(lensDistanceM=options.lensDistanceM, blinkPadS=options.blinkPadS, ...
     apertureMm=options.apertureMm, minClosedS=options.minClosedS, ...
-    maskRule=options.maskRule, model=M.options, cleaning=P);
+    maskRule=options.maskRule, maxInsertGapS=options.maxInsertGapS, model=M.options, cleaning=P);
 
 if options.plot
     plotEyeData(E, Q);
@@ -377,6 +405,43 @@ function v = assignAt(v, mask, vals)
 v(mask) = vals;
 end
 
+function [out, inserted] = uniformGazeGrid(tNs, fs, maxGapS)
+% Neon gaze times with dropped samples inserted: a gap between consecutive
+% samples longer than 1.5 samples (the model's break rule) and at most
+% maxGapS gets round(gap * fs) - 1 samples, evenly spaced in it (ns,
+% rounded). The original samples keep their times.
+tNs = tNs(:);
+dNs = diff(tNs);
+d = double(dNs) / 1e9;
+k = zeros(numel(d), 1);
+fill = d > 1.5 / fs & d <= maxGapS;
+k(fill) = max(1, round(d(fill) * fs) - 1);
+n = numel(tNs) + sum(k);
+out = zeros(n, 1, "int64");
+inserted = false(n, 1);
+pos = (1:numel(tNs))' + [0; cumsum(k)];
+out(pos) = tNs;
+for i = find(k)'
+    for j = 1:k(i)
+        out(pos(i) + j) = tNs(i) + int64(round(double(dNs(i)) * j / (k(i) + 1)));
+        inserted(pos(i) + j) = true;
+    end
+end
+end
+
+function out = bridgeInserted(mask, inserted)
+% mask at each run of inserted samples set to (sample before) & (sample
+% after): keeps a threshold run (closed lid, low aperture) whole across a
+% dropout, as it was on Neon's own samples.
+out = mask;
+[a, b] = runEdges(inserted);
+for k = 1:numel(a)
+    before = a(k) > 1 && out(max(a(k) - 1, 1));
+    after = b(k) < numel(out) && out(min(b(k) + 1, numel(out)));
+    out(a(k):b(k)) = before && after;
+end
+end
+
 function [a, b] = runEdges(mask)
 d = diff([false; mask(:); false]);
 a = find(d == 1); b = find(d == -1) - 1;
@@ -386,13 +451,19 @@ function G = scaleEccentricity(G, k)
 % Scale each gaze direction's angle from straight ahead (azimuth 0,
 % elevation 0) by k, keeping its direction about straight ahead.
 if k == 1, return; end
+% Clamps by clampUnit, not min/max, which would turn NaN (missing or
+% inserted samples) into +-1.
 az = G(:, 1); el = G(:, 2);
 x = cosd(el) .* sind(az); y = sind(el); z = cosd(el) .* cosd(az);
-ecc = acosd(min(max(z, -1), 1)) * k;
+ecc = acosd(clampUnit(z)) * k;
 mer = atan2(y, x);
 r = sind(ecc);
 x = r .* cos(mer); y = r .* sin(mer); z = cosd(ecc);
-G = [atan2d(x, z) asind(min(max(y, -1), 1))];
+G = [atan2d(x, z) asind(clampUnit(y))];
+end
+
+function v = clampUnit(v)
+v(v > 1) = 1; v(v < -1) = -1;
 end
 
 function B = closedLidBlinks(t, ap, closed, ca, cb, inNeon, bS, bE)
@@ -436,9 +507,10 @@ B = table([bS(:); lid(:, 1)], [bE(:); lid(:, 2)], ...
 B = sortrows(B, "startS");
 end
 
-function Q = cleanPupilAperture(t_ns, t_sec, fs, pupil_L, pupil_R, aperture_L, aperture_R, blinks_data, P)
+function Q = cleanPupilAperture(t_ns, t_sec, fs, pupil_L, pupil_R, aperture_L, aperture_R, blinks_data, P, inserted)
 % Pupil and eyelid aperture cleaning of the earlier processEyeData script
-% (sections 4-7), unchanged apart from running on the full gaze timebase.
+% (sections 4-7), unchanged apart from running on the full gaze timebase
+% (low-aperture runs kept whole across inserted samples).
 pupil_L((pupil_L < P.pupil_bounds_mm(1)) | (pupil_L > P.pupil_bounds_mm(2))) = NaN;
 pupil_R((pupil_R < P.pupil_bounds_mm(1)) | (pupil_R > P.pupil_bounds_mm(2))) = NaN;
 pupil_combined = mean([pupil_L, pupil_R], 2, 'omitnan');
@@ -483,6 +555,7 @@ is_blink = is_blink | padEvents(is_blink_inferred_raw, t_ns, pad_ns_pre, pad_ns_
 
 % unflagged blinks from sustained low mean eyelid aperture
 is_low_ap = (~is_blink) & (aperture_mean_raw < P.aperture_blink_thresh_mm);
+is_low_ap = bridgeInserted(is_low_ap, inserted) & ~is_blink;
 [ap_starts, ap_ends] = runEdges(is_low_ap);
 is_blink_aperture_raw = false(size(t_ns));
 for i = 1:length(ap_starts)

@@ -565,6 +565,7 @@ def map_model_gaze(gaze: pd.DataFrame, eye_states: pd.DataFrame, mapper_gaze: pd
                    geometry: RigGeometry | None = None, *, pixels: WorldPixels | None = None,
                    tag_frames: dict | None = None, fallback_vergence_bias_deg: float | None = None,
                    tag_size_m: float | None = None, measured_gaze_deg: np.ndarray | None = None,
+                   model_timestamps_ns: np.ndarray | None = None,
                    ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Map the eye-movement model's gaze into the world camera.
 
@@ -575,8 +576,13 @@ def map_model_gaze(gaze: pd.DataFrame, eye_states: pd.DataFrame, mapper_gaze: pd
     (model_gaze_deg, same grid, NaN where unmodelled) is then mapped with
     depth per model interval (depth_per_model_interval).
 
+    model_timestamps_ns: the model's grid, when Neon's dropped samples were
+    inserted (eyeDataProcessing.uniform_gaze_grid). It must hold every
+    gaze.csv time; model_gaze_deg, model_label and model_table are then on
+    this grid, while measured_gaze_deg stays on gaze.csv's rows.
+
     Returns:
-        model_table: one row per Neon gaze sample: timestamp [ns], gaze x/y
+        model_table: one row per model sample (default: per Neon gaze sample): timestamp [ns], gaze x/y
             [px] (one-based world pixels), azimuth/elevation [deg] in the
             world camera, inverse distance [1/m].
         measured_table: map_recording's table (mapper rows) for the measured
@@ -592,14 +598,23 @@ def map_model_gaze(gaze: pd.DataFrame, eye_states: pd.DataFrame, mapper_gaze: pd
     measured_table, metadata = _mapped_output(
         c, depth_per_sample(d, F, q_fix, q_prior), pixels, geometry, fallback_vergence_bias_deg)
     model_gaze_deg = np.asarray(model_gaze_deg, float)
-    if model_gaze_deg.shape != (d["ns"].size, 2):
-        raise ValueError("model_gaze_deg must have one row per Neon gaze sample")
-    q = depth_per_model_interval(d["t"], np.asarray(model_label), F, q_fix, q_prior)
+    if model_timestamps_ns is None:
+        ns, t, F_model = d["ns"], d["t"], F
+    else:
+        ns = np.asarray(model_timestamps_ns, np.int64)
+        pos = np.searchsorted(ns, d["ns"])
+        if np.any(pos >= ns.size) or not np.array_equal(ns[np.minimum(pos, ns.size - 1)], d["ns"]):
+            raise ValueError("model_timestamps_ns must contain every Neon gaze time")
+        t = (ns - d["ns"][0]) / 1e9                       # as d["t"], on the model grid
+        F_model = [dict(f, idx=pos[f["idx"]]) for f in F]  # fixation samples as grid rows
+    if model_gaze_deg.shape != (ns.size, 2):
+        raise ValueError("model_gaze_deg must have one row per model sample")
+    q = depth_per_model_interval(t, np.asarray(model_label), F_model, q_fix, q_prior)
     s = azel_to_vec(model_gaze_deg[:, 0], model_gaze_deg[:, 1])
     az, el = rig.world_azel(s, q)
     px = pixels.to_px(azel_to_vec(az, el))
     model_table = pd.DataFrame({
-        "timestamp [ns]": d["ns"], "gaze x [px]": px[:, 0], "gaze y [px]": px[:, 1],
+        "timestamp [ns]": ns, "gaze x [px]": px[:, 0], "gaze y [px]": px[:, 1],
         "azimuth [deg]": az, "elevation [deg]": el, "inverse distance [1/m]": q,
     })
     metadata["depth_source"] = "fused depth per Neon fixation, held over each model interval"

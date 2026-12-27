@@ -468,7 +468,7 @@ def _process_raw_world_helper(
     # Skip outputs that are already complete unless asked to rebuild them.
     keep: list[int] = [
         index for index, path in enumerate(processed_filepaths)
-        if overwrite_existing or not _is_hdf5_complete(path)
+        if overwrite_existing or not _is_hdf5_current(path, "processed")
     ]
     if not keep:
         return
@@ -871,7 +871,7 @@ def _process_raw_ms_helper(
         applied before matching world frames. Only the MS groups are rebuilt on retry.
     """
 
-    if not overwrite_existing and _is_hdf5_complete(processed_filepath):
+    if not overwrite_existing and _is_hdf5_current(processed_filepath, "processed"):
         return
 
     # Get the range of MS chunks to process.
@@ -1158,11 +1158,20 @@ def _process_raw_ms_helper(
 
 # Locations of the processed minispect results, and the version of the whole
 # processed-file layout (1: up to the joint minispect + camera fit; 2: the
-# minispect-only estimate, ms_util.MS_PROCESSED_VERSION 2). An in-place MS
-# update brings a version 1 file to version 2: the MS groups were the only change.
+# minispect-only estimate, ms_util.MS_PROCESSED_VERSION 2, and from 27 Dec
+# 2026 the eye-movement model; 3: the eye record on a uniform grid, Neon's
+# dropped samples inserted, metadata/Neon/eyeModel/nInsertedSamples and
+# obscuredReason bit "inserted"). An in-place MS update brings a version 1
+# file to version 2: the MS groups were the only change; it leaves the version
+# of a newer file as it is.
 MS_PROCESSED_GROUP: str = "GKA/MSProcessed"
 MS_PROCESSED_METADATA_GROUP: str = "metadata/GKA/MSProcessed"
-PROCESSED_FORMAT_VERSION: int = 2
+PROCESSED_FORMAT_VERSION: int = 3
+# Version of the intermediate.hdf5 layout (root attribute
+# intermediateFormatVersion, written with completed=True; none before 27 Dec
+# 2026). 3: eye record on the uniform grid, as processed format 3; numbered
+# alike so that a file's two versions can be checked against each other.
+INTERMEDIATE_FORMAT_VERSION: int = 3
 
 # Per-reading datasets kept unchanged by an in-place update: (group, name).
 _MS_KEPT_DATASETS: tuple[tuple[str, str], ...] = (
@@ -1223,7 +1232,8 @@ def _write_ms_groups(
         `-- estimator settings and provenance (strings and numbers)
 
     Unfitted readings (fewer than three usable channels) are NaN. The root
-    attribute processedFormatVersion is set to PROCESSED_FORMAT_VERSION.
+    attribute processedFormatVersion is set to PROCESSED_FORMAT_VERSION by a
+    full build; an in-place update raises it to 2 at most.
     """
     cal: dict = ms_util.load_minispect_calibration()
     n_readings: int = len(kept["timestamps"])
@@ -1311,7 +1321,12 @@ def _write_ms_groups(
         "msUpdated": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
         "msUpdatedBy": updated_by,
     })
-    processed_file.attrs["processedFormatVersion"] = PROCESSED_FORMAT_VERSION
+    if updated_by == "inPlace":
+        # Only the MS groups changed: version 2 at least, a newer version kept.
+        previous: int = int(processed_file.attrs.get("processedFormatVersion", 1))
+        processed_file.attrs["processedFormatVersion"] = max(previous, 2)
+    else:
+        processed_file.attrs["processedFormatVersion"] = PROCESSED_FORMAT_VERSION
 
 
 def ms_processed_status(processed_filepath: str | Path) -> tuple[bool, str]:
@@ -1602,6 +1617,23 @@ def _is_hdf5_complete(hdf5_path: str | Path) -> bool:
         return bool(hdf5_file.attrs.get("completed", False))
 
 
+def _is_hdf5_current(hdf5_path: str | Path, kind: Literal["intermediate", "processed"]) -> bool:
+    """Return True if the file is complete and has the current layout version.
+
+    kind picks the root attribute: intermediateFormatVersion
+    (INTERMEDIATE_FORMAT_VERSION) or processedFormatVersion
+    (PROCESSED_FORMAT_VERSION). A complete file of an older version counts as
+    missing for the builds, so it is rebuilt from raw (decided 27 Dec 2026:
+    all results come from one pipeline).
+    """
+    if not _is_hdf5_complete(hdf5_path):
+        return False
+    name, current = (("intermediateFormatVersion", INTERMEDIATE_FORMAT_VERSION) if kind == "intermediate"
+                     else ("processedFormatVersion", PROCESSED_FORMAT_VERSION))
+    with h5py.File(hdf5_path, "r") as hdf5_file:
+        return int(hdf5_file.attrs.get(name, 0)) == current
+
+
 def _align_gaze_to_raw_world_frames(
     recording_path: str | Path,
     intermediate: h5py.File,
@@ -1776,7 +1808,8 @@ def process_raw_recording(
         per-frame RGB averages when available. Script callers using worker
         processes need an if __name__ == "__main__" guard.
         With local staging, the final paths are only checked (completed flag)
-        before processing and written once at the end by a plain file copy.
+        before processing (completed flag and processedFormatVersion) and
+        written once at the end by a plain file copy.
         Local space of about PROCESSED_BYTES_PER_FRAME_ESTIMATE per frame and
         file is checked before starting.
     """
@@ -1797,7 +1830,7 @@ def process_raw_recording(
     # Only build the outputs that are missing or incomplete, unless asked to rebuild.
     todo: list[int] = [
         index for index, path in enumerate(processed_filepaths)
-        if overwrite_existing or not _is_hdf5_complete(path)
+        if overwrite_existing or not _is_hdf5_current(path, "processed")
     ]
 
     # Finished files whose MS results predate the current estimator, weights or
@@ -1844,8 +1877,9 @@ def process_raw_recording(
     # Ensure that the intermediate file exists and 
     # we didn't pass in the same hdf5 file for the intermediate filepath 
     # and the output filepath
-    if not _is_hdf5_complete(intermediate_filepath):
-        raise ValueError(f"Missing or incomplete intermediate file: {intermediate_filepath}")
+    if not _is_hdf5_current(intermediate_filepath, "intermediate"):
+        raise ValueError(f"Missing, incomplete or outdated (intermediateFormatVersion is not "
+                         f"{INTERMEDIATE_FORMAT_VERSION}) intermediate file: {intermediate_filepath}")
     
     for path in processed_filepaths:
         if path.exists() and path.samefile(intermediate_filepath):
